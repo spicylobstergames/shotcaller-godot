@@ -335,3 +335,76 @@ but unwired (like `unit_move_ended`) — do not rewire them. The old `agent.gd`
 signal connection, `Agent.on_arrive`, and every action `on_arrive` hook are
 gone; `tests/unit/test_arrival_dispatch.gd` pins the absence via a source
 lint. Golden replay unchanged; boot smoke unchanged.
+
+## D16 — Editor mode buttons: an off-signal is a group switch, not a deselect
+
+**Decision:** `editor_ui.gd::_on_mode_toggled(active, mode_name)` emits
+`mode_requested(mode_name)` when `active`, and on `active == false` emits `""`
+**only when the button's `ButtonGroup` has no pressed button left**
+(`group.get_pressed_button() == null`). One user action produces exactly one
+mode signal, and button/tool-box visibility is decided once, in
+`set_mode_active()`.
+
+**Why:** Godot's press path unpresses the previously lit group member *before*
+the newly pressed button reports its own `toggled(true)`
+(`BaseButton::_unpress_group()`; `get_pressed_button()` is a live scan of the
+group in 4.7.2 — `base_button.cpp:723-730`, a loop returning the first
+`is_pressed()`, with no cached "current" member to go stale). The previous
+one-liner, `mode_requested.emit(mode_name if active else "")`, read that
+outgoing `toggled(false)` as "drop every mode": `_set_mode("")` ran
+**re-entrantly inside the press**, its `set_mode_active(previous, false)`
+cleared the button that was mid-press, so the incoming button's own signal
+arrived as `toggled(false)` and the editor landed in `mode == ""` — the state
+that hides every tool box. Owner report: "clicking Buildings shows no buildings
+options". Lanes and Tiles looked fine only because their number-key shortcuts
+bypass the `ButtonGroup`. Measured with a clean (non-re-entrant) probe on
+4.7.2: `set_pressed(true)` on an unlit grouped button emits
+`toggled(prev, false)` then `toggled(new, true)`, with the group already
+pointing at the new button during the first emission.
+
+**Consequences:** do not re-fix this by special-casing one mode button or by
+deferring the emission — the guard is engine semantics. `allow_unpress = true`
+keeps the real deselect (re-click the lit mode) working: the group is then
+empty and `""` is still emitted, as are Escape and the number key. Host-driven
+lit-state changes go through `set_pressed_no_signal()`, which emits nothing, so
+GUI and host cannot ping-pong. Pinned by
+`tests/unit/test_map_editor_tools.gd::_test_mode_button_press`, which drives
+the buttons through a real `Button.set_pressed()` — the only route that can
+reproduce the defect, since `push_input` cannot toggle a grouped button.
+
+## D17 — Editor right-click picks a building by its selection footprint
+
+**Decision:** `map_editor.gd::_buildings_pick()` measures the right-press
+against the building's **selection footprint** — `collisions/select`'s position
+and circle radius, held as `selection_position` / `selection_radius`, scaled
+into viewport space by the canvas transform — with the distance to the ring
+edge floored at 0. Selection data is filled by the game's own loader,
+`Collisions.setup(building)`, on map install and on placement. `_drag_move`
+applies the `grab_offset` recorded at the grab (press point → origin) so a
+footprint grab does not jump the origin under the cursor, while the 64px snap
+still runs on the origin.
+
+**Why:** the pick compared the press to `node.position` only. A tower's
+selection circle (r=45) is centred 20px above the origin and its art reaches
+~68px above it, so a click on the visible body of a zoomed-in building measured
+51-68 viewport px from the origin — outside the 48px reach — and the refusal
+was silent, which read as "right-click can't select buildings". In-game
+click-select already uses this footprint (`controls/selection.gd`:
+`global_position + selection_position` through `Utils.circle_point_collision`),
+so mirroring it keeps editor picking and gameplay picking the same shape
+instead of inventing a third rule. `Collisions.setup()` is a pure data copy —
+no quadtree insert, no `WorldState` write, no `map_manager` — so the editor may
+run it on its own map copy without touching gameplay.
+
+**Consequences:** stored positions are unchanged (`best["orig"]` is still
+`node.position`), so dragging, snapping, saving, loading and the golden replay
+are untouched; only what the pick *measures* changed. `_sync_one_building_selection`
+skips nodes with no `selection_radius` (not Unit-derived) because
+`Collisions.setup()` dereferences `select.shape.radius` unguarded — a
+non-`CircleShape2D` select shape would error there. A near-miss press now logs
+the distance ("Nearest building is 159 px away - right-click within 48 px to
+grab it.") in the same viewport pixels the pick compared, instead of refusing
+in silence. `Utils.click_distance()` is origin-based and deliberately **not**
+mirrored: it is an attack-range helper, not a click-select helper. Pinned by
+`_test_building_footprint_pick` (ring grab out of origin reach, drag delta,
+grid snap, one undo action, near-miss log).

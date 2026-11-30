@@ -57,13 +57,17 @@ Tile-map battlefields and everything that populates them.
   wheel over it scrolls the log, over the map it zooms).
   **Move = right-click drag (M6):** in Lanes mode a right-press grabs the nearest
   **lane point** and drags it, in Buildings mode the nearest **building**
-  (pre-placed ones included); each drag is one undo step, snaps to the 64px grid
-  and is position-only (names, teams, subtypes and point counts never change); a
-  grab with no motion leaves no history entry. Left-click keeps adding lane
-  points / placing buildings; Tiles keeps left-paint / right-erase. The store and
-  the tool behaviors are regression-tested in `tests/unit/test_map_store.gd` /
-  `test_map_editor_tools.gd`; windowed feel and layout are manual checks
-  (`plans/M4.md`, `plans/M5.md`, `plans/M6.md`).
+  (pre-placed ones included) measured against its **selection footprint** — the
+  `collisions/select` circle the game itself click-selects with (filled by
+  `Collisions.setup()` on map open and on placement), so right-clicking the
+  visible body of a zoomed-in building grabs it, and a press that reaches nothing
+  logs how far off it was. Each drag is one undo step, snaps the origin to the
+  64px grid and is position-only (names, teams, subtypes and point counts never
+  change); a grab with no motion leaves no history entry. Left-click keeps
+  adding lane points / placing buildings; Tiles keeps left-paint / right-erase.
+  The store and the tool behaviors are regression-tested in
+  `tests/unit/test_map_store.gd` / `test_map_editor_tools.gd`; windowed feel and
+  layout are manual checks (`plans/M4.md`, `plans/M5.md`, `plans/M6.md`).
 - `map_manager.gd` resolves maps generically: preloaded shipping maps by var,
   then `res://map/maps/<name>.tscn`, then `user://maps/<name>.tscn`, and a
   full `res://`/`user://` path directly (the shipping path wins when a name

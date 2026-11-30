@@ -115,7 +115,7 @@ fake token — self-reporting cannot exclude that, only make it conscious
 | `test_goap_index.gd` | `docs/ai/goap-index.md` matches the GOAP-GUIDE banners | Lint |
 | `test_sight_radius.gd` | Sight is distance-filtered (no phantom targets beyond vision) | Unit |
 | `test_map_store.gd` | Runtime map store: save/load roundtrip, owner preservation, name sanitization, user:// listing/deletion, listing-integrity guard (a foreign-directory listing cannot read as map names) | Unit |
-| `test_map_editor_tools.gd` | Runtime editor tools driven through the real scene: mode panel (four top-right buttons + keys 1-4, exclusive one-lit buttons, per-mode tool-box visibility, boot Map mode, tool mode drops on map install, re-press/Escape deselect, LineEdit + modifier guards on the digits, no ScrollContainer anywhere — only the log scrolls, Undo/Redo + log always visible), kind-scoped right-click drags (Lanes mode drags lane points only, Buildings mode buildings only; snap, one undo step per drag, no-motion grab, overlay follow, eaten-release commit) and the mirror-paint toggle (stroke twins vs. asymmetric) | Unit |
+| `test_map_editor_tools.gd` | Runtime editor tools driven through the real scene: mode panel (four top-right buttons + keys 1-4, exclusive one-lit buttons, per-mode tool-box visibility, boot Map mode, tool mode drops on map install, re-press/Escape deselect, LineEdit + modifier guards on the digits, no ScrollContainer anywhere — only the log scrolls, Undo/Redo + log always visible), kind-scoped right-click drags (Lanes mode drags lane points only, Buildings mode buildings only, picked by their `collisions/select` footprint with a grab offset and a near-miss distance log (D17); snap, one undo step per drag, no-motion grab, overlay follow, eaten-release commit), mode buttons driven through real `Button` presses — a `ButtonGroup` press is a group switch, not a deselect (D16) — and the mirror-paint toggle (stroke twins vs. asymmetric) | Unit |
 
 *(golden replay — snapshot file, not a test class; see section above)*
 
@@ -387,6 +387,12 @@ deliberately):- `arrive_at_destination.gd is_valid()` hard-returns `false` (acti
   zero script errors.
 - `addons/` (including `addons/gui`) is excluded from the whole-project
   smoke tests: third-party code, not ours to gate.
+- The runtime editor's mode panel cannot be clicked with a real mouse headless:
+  `push_input` does not toggle a grouped `Button`, so its press route is
+  exercised through `Button.set_pressed()` and the "re-click the lit mode to
+  deselect" gesture through its engine equivalent `set_pressed(false)`
+  (`DECISIONS.md` D16). Pointer feel and panel layout stay manual checks
+  (`plans/M6.md`).
 - `spawns.gd` floor-split payment can leave a remainder unpaid (cost 3 across
   2 leaders deducts 2 total). Accepted deliberately — identical to the
   pre-existing `lumberjack_hire` convention; the pooled check still gates
