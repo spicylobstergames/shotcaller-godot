@@ -408,3 +408,46 @@ in silence. `Utils.click_distance()` is origin-based and deliberately **not**
 mirrored: it is an attack-range helper, not a click-select helper. Pinned by
 `_test_building_footprint_pick` (ring grab out of origin reach, drag delta,
 grid snap, one undo action, near-miss log).
+
+## D18 — Map-editor building color is derived from the saved `team`, not from saved sprite overrides
+
+**Decision:** a building's editor color is produced by applying
+`BuildingLogic.apply_editor_team_visuals` — the same `sprites/body` animation swap
+(`"default"` / `"red"` / `"neutral"`) the placement paths already use — at two
+points: when the scaffold builds a new map (`map_scaffold.gd::_add_building`), and
+when any map is installed in the runtime editor
+(`map_editor.gd::_install_map` -> `_sync_building_team_visuals`, walking
+`buildings/<team>/<building>` and reading each building's own `team`). Sprite
+overrides inside a building instance are **not** persisted, and ownership of an
+instanced subtree is **not** widened to make them persist.
+
+**Why:** "New map" set `team` on all ten scaffold buildings but recolored no
+sprite, and every building scene ships the blue `"default"` animation, so a fresh
+map — red castle included — came into the editor all blue. Persisting the recolor
+is not available on these save paths: `PackedScene.pack()` writes overrides only
+for nodes the packed root OWNS, and a building instance's sprites belong to the
+instance. Measured on 4.7.2: `animation`, `visible` and `z_index` set on a
+grandchild are all dropped across save+reload (the saved map holds zero
+`animation =` lines and no instance-internal node blocks); only the instance
+ROOT's `position`/`team`/`subtype` survive. The shipping maps do carry red/neutral
+sprites in their files because they were authored in the Godot editor, which
+tracks instance overrides — a runtime-built tree cannot reproduce that. Widening
+ownership to flatten instance internals is the tempting wrong fix: it is what
+produced the original "name clashes with buildings/blue/castle/hud" load errors
+`map_scaffold.gd::_assign_owner` exists to avoid. `team` on the instance root is
+therefore the durable color source, and the game already treats it that way
+(`map_manager.setup_buildings` -> `Unit.reset_unit` -> `setup_team` -> `set_anim`),
+so gameplay colors were never broken — only the editor previews were.
+
+**Consequences:** a saved map reopened in the runtime editor is recolored on
+install; a saved map opened in the **Godot editor's dock** still shows the shipped
+blue art until the game boots (the owner chose to keep the recolor scoped to the
+map editors on 2026-11-29 rather than recoloring in `map/maps/base_map.gd`
+`_ready()` for every map load, which would put editor preview logic in the
+gameplay load path). Pinned by `tests/unit/test_map_editor.gd::_test_scaffold_team_colors`
+(all ten scaffold colors, each wanted animation really present in its
+`SpriteFrames`, expectations checked against `one_lane_map.tscn`, plus
+`team='red'` survives while the sprite override does not) and
+`tests/unit/test_map_editor_tools.gd::_test_building_team_colors` (New map colors,
+and an install whose sprites were pushed back to the shipped defaults recolors
+from `team`).

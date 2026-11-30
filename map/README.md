@@ -23,7 +23,7 @@ Tile-map battlefields and everything that populates them.
   Plugins): a dock with **New map scene** (scaffolds a contract-satisfying
   map — tiles/ground|walls|trees TileMapLayers with the shared TileSets,
   fog, `buildings/<team>/<building>`, a default `mid` lane, `closest_tree`
-  markers), **Validate open map** (checks the runtime contract that
+  markers, each building animated in its team color), **Validate open map** (checks the runtime contract that
   `map_manager.gd`/`spawns.gd` read by path, including building `subtype`
   matching a lane), and **Draw lanes** (canvas mode: left-click adds
   tile-snapped points to the selected lane, Escape exits, "New lane" adds a
@@ -65,6 +65,13 @@ Tile-map battlefields and everything that populates them.
   64px grid and is position-only (names, teams, subtypes and point counts never
   change); a grab with no motion leaves no history entry. Left-click keeps
   adding lane points / placing buildings; Tiles keeps left-paint / right-erase.
+  **Team color (buildings):** every building shows its team color — the
+  `sprites/body` animation swap this project uses (`"default"` = blue, `"red"`,
+  `"neutral"`) — applied by the scaffold on New map and re-derived from each
+  building's saved `team` whenever the editor installs a map. Sprite overrides
+  inside a building instance do not survive the save (`DECISIONS.md` D18), so
+  `team` on the instance root is the durable truth; the game recolors the same
+  way when a map boots.
   The store and the tool behaviors are regression-tested in
   `tests/unit/test_map_store.gd` / `test_map_editor_tools.gd`; windowed feel and
   layout are manual checks (`plans/M4.md`, `plans/M5.md`, `plans/M6.md`).
