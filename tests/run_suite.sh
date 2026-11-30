@@ -28,7 +28,12 @@ STEP_TIMEOUT="${STEP_TIMEOUT:-180}"
 # (clicking a mode left the left tool panel with no tool box), and Buildings
 # mode picking a building by its selection footprint instead of its origin
 # (right-clicking a building's body did nothing, in silence).
-EXPECTED_UNIT_TESTS="${EXPECTED_UNIT_TESTS:-810}"
+# Bumped 810 -> 827 for team COLORS: test_map_editor.gd now checks the scaffold's
+# buildings animate their team color (and pins that sprite overrides inside a
+# building instance do NOT survive pack()), and test_map_editor_tools.gd checks
+# a New map's colors plus the install-time re-derivation from each building's
+# saved `team`.
+EXPECTED_UNIT_TESTS="${EXPECTED_UNIT_TESTS:-827}"
 
 # Godot binary: argument > GODOT env var > "godot" on PATH.
 GODOT="${1:-${GODOT:-godot}}"

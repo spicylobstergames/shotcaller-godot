@@ -40,11 +40,18 @@ extends RefCounted
 #     (M3 contract), off = only where clicked (asymmetric maps authorable).
 #     Asserted by cell VALUES and an erase->paint sequence, never by scaffold
 #     cell counts, so the test cannot be flaked by scaffold paint overlap.
+#   - Team colors: a New map's buildings show their team color (red structures
+#     "red", neutrals "neutral", blue the shipped "default"), and installing a
+#     map RE-DERIVES those animations from each building's saved `team` — sprite
+#     overrides inside a building instance do not survive PackedScene.pack()
+#     (pinned in test_map_editor.gd), so a reloaded map is recolored on install
+#     the way the game recolors on Unit.setup_team.
 # =============================================================================
 
 const EditorScene = preload("res://map/editor/map_editor.tscn")
 const EditorUI = preload("res://map/editor/editor_ui.gd")
 const LaneLogic = preload("res://addons/map_editor/lane_logic.gd")
+const Scaffold = preload("res://addons/map_editor/map_scaffold.gd")
 const TileBrush = preload("res://addons/map_editor/tile_brush_logic.gd")
 
 
@@ -60,6 +67,7 @@ func run(harness) -> void:
 		_test_move_wiring(harness, editor)
 		_test_mode_button_press(harness, editor)
 		_test_building_footprint_pick(harness, editor)
+		_test_building_team_colors(harness, editor)
 	editor.free()
 
 
@@ -662,11 +670,70 @@ func _test_building_footprint_pick(harness, editor) -> void:
 
 
 # ---------------------------------------------------------------------------
+# Team colors: New map shows red/red/blue/neutral, and an install RE-DERIVES
+# them from each building's saved `team`. Sprite overrides inside a building
+# instance cannot survive this editor's save path (pack() writes overrides only
+# for nodes the packed root owns — pinned by test_map_editor.gd's roundtrip), so
+# a map that comes back with the scenes' shipped animations has to be recolored
+# on install, exactly like the game recolors on Unit.setup_team.
+# ---------------------------------------------------------------------------
+
+func _test_building_team_colors(harness, editor) -> void:
+	var ui = ui_of(editor)
+	ui.new_map_requested.emit()
+	var map: Node = editor.map_root
+	harness.check(map != null, "New map installs a scaffold to color-check")
+	if map == null:
+		return
+	harness.check_equal(_body_color(map, "buildings/red/castle"), "red",
+			"New map's red castle shows red")
+	harness.check_equal(_body_color(map, "buildings/red/tower"), "red",
+			"New map's red tower shows red")
+	harness.check_equal(_body_color(map, "buildings/blue/barrack"), "default",
+			"New map's blue barrack shows the shipped blue default")
+	harness.check_equal(_body_color(map, "buildings/blue/camp"), "neutral",
+			"New map's neutral camp shows neutral")
+
+	# The reload case, simulated without touching disk (this file does no saves):
+	# a scaffold whose building sprites are pushed back to the animation their
+	# scenes ship, which is exactly what a save+reload leaves behind.
+	var stale: Node = Scaffold.new().build_map()
+	var reset := 0
+	for team_dir in stale.get_node("buildings").get_children():
+		for building in team_dir.get_children():
+			var sprite := building.get_node_or_null("sprites/body") as AnimatedSprite2D
+			if sprite != null:
+				sprite.animation = "default"
+				reset += 1
+	harness.check_equal(reset, 10, "the stale fixture flattened all 10 scaffold buildings")
+
+	editor._install_map(stale, "stale")
+	harness.check_equal(_body_color(editor.map_root, "buildings/red/castle"), "red",
+			"install re-derives red from the saved team")
+	harness.check_equal(_body_color(editor.map_root, "buildings/red/tower"), "red",
+			"install re-derives every red structure")
+	harness.check_equal(_body_color(editor.map_root, "buildings/red/blacksmith"), "neutral",
+			"install keeps a red-directory neutral neutral, not red")
+	harness.check_equal(_body_color(editor.map_root, "buildings/blue/castle"), "default",
+			"install leaves blue alone")
+
+
+# ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
 func ui_of(editor) -> Node:
 	return editor.get_node("UILayer/EditorUI")
+
+
+# The animation a building's main sprite shows — in this project the team color
+# is an animation swap on sprites/body (Unit.set_anim), so reading it is how a
+# headless test sees a COLOR.
+func _body_color(map: Node, building_path: String) -> String:
+	var sprite := map.get_node_or_null(building_path + "/sprites/body") as AnimatedSprite2D
+	if sprite == null:
+		return "<missing sprite>"
+	return sprite.animation
 
 
 # Which mode buttons are lit / which per-mode tool boxes are visible, as ordered

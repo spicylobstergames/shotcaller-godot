@@ -12,7 +12,11 @@ extends RefCounted
 # The validator must accept the shipping maps (one-lane, three-lane) with zero
 # errors, accept the scaffold with zero errors (including a save/load
 # roundtrip through ResourceSaver), and catch each contract break it claims
-# to catch.
+# to catch. The scaffold's buildings must also carry their TEAM COLOR (the
+# animation swap on sprites/body that this project uses — Unit.set_anim), and
+# the roundtrip pins that sprite overrides INSIDE a building instance do not
+# survive PackedScene.pack(), which is why the editor re-derives colors from
+# each building's saved `team` (map/editor/map_editor.gd).
 # =============================================================================
 
 const Scaffold = preload("res://addons/map_editor/map_scaffold.gd")
@@ -26,6 +30,7 @@ func run(harness) -> void:
 	_test_plugin_scripts_parse(harness)
 	_test_scaffold_passes_validation(harness)
 	_test_scaffold_structure(harness)
+	_test_scaffold_team_colors(harness)
 	_test_write_and_reload_roundtrip(harness)
 	_test_existing_maps_pass(harness)
 	_test_error_detection(harness)
@@ -124,6 +129,62 @@ func _test_scaffold_structure(harness) -> void:
 	map.free()
 
 
+# ---------------------------------------------------------------------------
+# A new map's buildings carry their team COLOR, not just their team metadata.
+# Every building scene ships the blue "default" animation and the recolor
+# normally happens at runtime (Unit.setup_team -> set_anim), so a scaffold that
+# only sets `team` walks into the editor all blue — red castle included. The
+# expectations below are the shipping maps' own convention (checked against
+# one_lane_map.tscn at the end of this test), not an invention: red structures
+# animate "red", neutrals "neutral", blue stays "default".
+# ---------------------------------------------------------------------------
+
+func _test_scaffold_team_colors(harness) -> void:
+	var expectations := {
+		"buildings/blue/castle": "default",
+		"buildings/blue/barrack": "default",
+		"buildings/blue/tower": "default",
+		"buildings/blue/blacksmith": "neutral",
+		"buildings/blue/camp": "neutral",
+		"buildings/red/castle": "red",
+		"buildings/red/barrack": "red",
+		"buildings/red/tower": "red",
+		"buildings/red/blacksmith": "neutral",
+		"buildings/red/camp": "neutral",
+	}
+	var map: Node = Scaffold.new().build_map()
+	var wrong := PackedStringArray()
+	var no_frames := PackedStringArray()
+	for building_path in expectations:
+		var wanted: String = expectations[building_path]
+		var sprite := map.get_node_or_null(building_path + "/sprites/body") as AnimatedSprite2D
+		if sprite == null:
+			no_frames.append("%s/sprites/body missing" % building_path)
+			continue
+		if sprite.sprite_frames == null or not sprite.sprite_frames.has_animation(wanted):
+			no_frames.append("%s has no '%s' frames" % [building_path, wanted])
+		elif sprite.animation != wanted:
+			wrong.append("%s='%s' want '%s'" % [building_path, sprite.animation, wanted])
+	harness.check_equal(wrong.size(), 0,
+			"scaffold buildings show their team color%s" % _list(wrong))
+	# A color that the sprite has no frames for is not a color: AnimatedSprite2D
+	# ignores an unknown animation name, which would put the building back to
+	# whatever it shipped.
+	harness.check_equal(no_frames.size(), 0,
+			"every scaffold team color is a real animation in its SpriteFrames%s"
+			% _list(no_frames))
+	map.free()
+
+	var shipping: Node = (OneLaneMap as PackedScene).instantiate()
+	harness.check_equal(_body_animation(shipping, "buildings/red/castle"), "red",
+			"shipping one_lane_map stores its red castle as 'red'")
+	harness.check_equal(_body_animation(shipping, "buildings/blue/castle"), "default",
+			"shipping one_lane_map stores its blue castle as 'default'")
+	harness.check_equal(_body_animation(shipping, "buildings/blue/blacksmith"), "neutral",
+			"shipping one_lane_map stores its neutrals as 'neutral'")
+	shipping.free()
+
+
 func _test_write_and_reload_roundtrip(harness) -> void:
 	var path := "user://map_editor_roundtrip.tscn"
 	var err: int = Scaffold.new().write_map(path)
@@ -147,6 +208,21 @@ func _test_write_and_reload_roundtrip(harness) -> void:
 			var closest: Node = reloaded.get_node_or_null("buildings/blue/blacksmith/closest_tree")
 			harness.check(closest != null and closest.get_owner() == reloaded,
 					"reloaded closest_tree stays owned by the map scene (editable addition)")
+			# Color is NOT a saved sprite override on this path. PackedScene.pack()
+			# writes overrides only for nodes the packed root OWNS, and a building
+			# instance's sprites belong to the instance, so the scaffold's red
+			# sprites do not round-trip (measured on 4.7.2: animation, visible and
+			# z_index on a grandchild are all dropped; only the instance ROOT's
+			# position/team/subtype survive). The durable color source is `team` on
+			# the instance root, which the editor and the game re-derive sprites
+			# from (map_editor.gd _sync_building_team_visuals, Unit.setup_team).
+			# Pinned as 'default' so a Godot change that DOES persist sprite
+			# overrides shows up here instead of silently diverging.
+			var red_castle: Node = reloaded.get_node("buildings/red/castle")
+			harness.check_equal(red_castle.get("team"), "red",
+					"reloaded red castle keeps team 'red' (the durable color source)")
+			harness.check_equal(_body_animation(reloaded, "buildings/red/castle"), "default",
+					"instance-internal sprite overrides do not survive pack()")
 			reloaded.free()
 		else:
 			harness.check(false, "reloaded scaffold scene could be loaded")
@@ -365,3 +441,19 @@ func _describe(problems: Array) -> String:
 	for problem in problems:
 		parts.append("[%s] %s" % [problem.level, problem.message])
 	return " — " + "; ".join(PackedStringArray(parts))
+
+
+func _list(items: PackedStringArray) -> String:
+	if items.is_empty():
+		return ""
+	return " — " + ", ".join(items)
+
+
+# The animation a building's main sprite is showing — in this project the team
+# color IS an animation swap on sprites/body (Unit.set_anim, and the animation
+# overrides the shipping maps store on their building instances).
+func _body_animation(map: Node, building_path: String) -> String:
+	var sprite := map.get_node_or_null(building_path + "/sprites/body") as AnimatedSprite2D
+	if sprite == null:
+		return "<missing sprite>"
+	return sprite.animation

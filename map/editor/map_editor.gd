@@ -124,6 +124,7 @@ func _install_map(map: Node2D, display_name := "untitled") -> void:
 	# nodes. (A loaded .tscn already owns its subtree; a fresh scaffold does not.)
 	MapStore.own_tree(map, map)
 	_sync_building_selection(map)
+	_sync_building_team_visuals(map)
 	_hide_for_editing(map)
 	undo_redo.clear_history()
 
@@ -712,6 +713,32 @@ func _sync_one_building_selection(building: Node) -> void:
 	if building.get("selection_radius") == null:
 		return
 	Collisions.setup(building)
+
+
+# Team COLOR, rebuilt from the saved `team` on install — the sibling of
+# _sync_building_selection, for the same reason: the sprite animation that IS
+# the color does not survive this editor's save path. PackedScene.pack() writes
+# overrides for nodes the packed root OWNS, and a building instance's internal
+# sprites belong to the instance, so nothing under buildings/<team>/<name>/…
+# is written (measured on 4.7.2: an animation/visible/z_index change on a
+# grandchild is lost across save+reload; only the instance ROOT's
+# position/team/subtype survive). The shipping maps carry red/neutral sprites in
+# their files because they were authored in the Godot editor, which tracks
+# instance overrides; the scaffold and placed buildings cannot. So `team` on the
+# instance root is the durable truth and the preview is re-derived from it, the
+# same mapping Unit.setup_team applies when the game boots.
+func _sync_building_team_visuals(map: Node) -> void:
+	if map == null:
+		return
+	var buildings_node: Node = map.get_node_or_null("buildings")
+	if buildings_node == null:
+		return
+	for team_dir in buildings_node.get_children():
+		for building in team_dir.get_children():
+			var stored_team: Variant = building.get("team")
+			var fallback: Variant = team_dir.get("name")
+			BuildingLogic.apply_editor_team_visuals(building,
+					stored_team if stored_team is String else str(fallback))
 
 
 # Selection data, read defensively: an editor map can hold a Node2D that is not

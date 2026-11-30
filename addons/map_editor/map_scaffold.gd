@@ -17,6 +17,7 @@ extends RefCounted
 # =============================================================================
 
 const BASE_MAP_SCRIPT := preload("res://map/maps/base_map.gd")
+const BuildingLogic := preload("res://addons/map_editor/building_logic.gd")
 const SOURCE_MAP := preload("res://map/maps/one_lane_map.tscn")
 const CASTLE_SCENE := preload("res://unit/buildings/castle.tscn")
 const BARRACK_SCENE := preload("res://unit/buildings/barrack.tscn")
@@ -232,6 +233,15 @@ func _add_building(parent: Node, scene: PackedScene, building_name: String,
 	building.position = position
 	building.subtype = subtype
 	building.team = team
+	# Team metadata alone is not a color. The building scenes ship the blue
+	# "default" animation and the recolor otherwise happens at runtime
+	# (Unit.setup_team -> set_anim via reset_unit), so a scaffold that only sets
+	# `team` walks into both editors all blue — red castle included. Apply the
+	# same mapping the placement paths use (BuildingLogic.apply_editor_team_visuals,
+	# as called in map_editor_plugin.gd and map/editor/map_editor.gd), which is
+	# also what the shipping maps store on their instances: buildings/red/*
+	# sprites animate "red", neutrals "neutral", blue stays "default".
+	BuildingLogic.apply_editor_team_visuals(building, team)
 	parent.add_child(building)
 	return building
 
