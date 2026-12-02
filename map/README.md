@@ -21,17 +21,23 @@ Tile-map battlefields and everything that populates them.
   `tests/unit/test_mirror_tiles.gd`.
 - `../addons/map_editor/` — editor plugin (enable it in Project Settings →
   Plugins): a dock with **New map scene** (scaffolds a contract-satisfying
-  map — tiles/ground|walls|trees TileMapLayers with the shared TileSets,
+  map — `tiles/ground` carrying one TileMapLayer per ground texture (`Ground`,
+  `Grass`, `Grass Dark`, `Mud`, `Brick Old`, `Brick`, `Brick Square`, `Water`,
+  all sharing the shipping maps' one ground TileSet) plus `tiles/walls/Walls` and
+  `tiles/trees/Trees`,
   fog, `buildings/<team>/<building>`, a default `mid` lane, `closest_tree`
   markers, each building animated in its team color), **Validate open map** (checks the runtime contract that
   `map_manager.gd`/`spawns.gd` read by path, including building `subtype`
-  matching a lane), and **Draw lanes** (canvas mode: left-click adds
+  matching a lane), **Paint tiles** (canvas mode: the layer to paint is chosen
+  from a dropdown that lists the map's own layers in its draw order, and Move
+  up / Move down reorder a ground layer, one Ctrl+Z step each), and **Draw lanes**
+  (canvas mode: left-click adds
   tile-snapped points to the selected lane, Escape exits, "New lane" adds a
   `lane_N` line — all undoable). Scaffold, validator, and lane logic are
   editor-free RefCounted code, regression-tested in
   `tests/unit/test_map_editor.gd` / `test_lane_logic.gd` /
   `test_map_loader.gd`.
-- `editor/` — the **runtime** map editor (M4, M5, M6): `map_editor.tscn` with
+- `editor/` — the **runtime** map editor (M4, M5, M6, M7): `map_editor.tscn` with
   `map_editor.gd` / `editor_ui.gd` / `editor_camera.gd` / `lane_overlay.gd` /
   `map_store.gd`, opened by the main menu's **Map editor** button. It is a
   scene, not an EditorPlugin: it rebuilds what the dock gets from the editor
@@ -52,7 +58,8 @@ Tile-map battlefields and everything that populates them.
   left panel shows **only the active mode's controls** (Lanes: lane dropdown +
   New lane; Buildings: building + team dropdowns; Map: map dropdown,
   Open/Refresh/New, name entry, Save/Delete/Validate/Play, Exit; Tiles: Mirror
-  paint, brush, block, tile pickers) and never scrolls — Undo/Redo and the log
+  paint, layer dropdown with Move layer up/down, block, tile pickers) and never
+  scrolls — Undo/Redo and the log
   are always visible, and the log is the **only** scrolling region (so the mouse
   wheel over it scrolls the log, over the map it zooms).
   **Move = right-click drag (M6):** in Lanes mode a right-press grabs the nearest
@@ -65,6 +72,24 @@ Tile-map battlefields and everything that populates them.
   64px grid and is position-only (names, teams, subtypes and point counts never
   change); a grab with no motion leaves no history entry. Left-click keeps
   adding lane points / placing buildings; Tiles keeps left-paint / right-erase.
+  **Tiles = which layer, and in what order (M7):** the Tiles panel's dropdown
+  lists the map's OWN paintable layers — `tiles/ground`'s `TileMapLayer` children
+  in tree order, then `Walls`, then `Trees` — and a stroke paints the selected
+  one. Godot draws a container's children in tree order, so that list **is** the
+  map's draw order, and "Move layer up / Move layer down" changes it for a ground
+  layer (`move_child` among `tiles/ground`'s children, one undo step, refused at
+  either end and on the two contract layers). `PackedScene` saves the tree order,
+  so a reordered map reloads reordered — no extra field anywhere to keep in sync.
+  The list is rebuilt from the tree whenever the tree changes under the editor —
+  the editor's own Ctrl+Z / Ctrl+Y of a Move, a hand reorder of the layer in the
+  Godot Scene tree dock, or a different scene being edited — because the dock
+  watches `tiles/ground`'s `child_order_changed` signal. And a greyed Move button
+  is explained in the log when the selection lands (a disabled button cannot
+  report anything itself), so "it cannot move" is never just a dimmed control.
+  All eight ground layers share the shipping maps' one ground TileSet, so any of
+  them can paint any ground tile; the split is about what covers what, not about
+  restricting palettes (`DECISIONS.md` D19). Layers are not added or removed by
+  the editors.
   **Team color (buildings):** every building shows its team color — the
   `sprites/body` animation swap this project uses (`"default"` = blue, `"red"`,
   `"neutral"`) — applied by the scaffold on New map and re-derived from each
@@ -74,7 +99,8 @@ Tile-map battlefields and everything that populates them.
   way when a map boots.
   The store and the tool behaviors are regression-tested in
   `tests/unit/test_map_store.gd` / `test_map_editor_tools.gd`; windowed feel and
-  layout are manual checks (`plans/M4.md`, `plans/M5.md`, `plans/M6.md`).
+  layout are manual checks (`plans/M4.md`, `plans/M5.md`, `plans/M6.md`,
+  `plans/M7.md`).
 - `map_manager.gd` resolves maps generically: preloaded shipping maps by var,
   then `res://map/maps/<name>.tscn`, then `user://maps/<name>.tscn`, and a
   full `res://`/`user://` path directly (the shipping path wins when a name

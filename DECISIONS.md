@@ -451,3 +451,114 @@ gameplay load path). Pinned by `tests/unit/test_map_editor.gd::_test_scaffold_te
 `tests/unit/test_map_editor_tools.gd::_test_building_team_colors` (New map colors,
 and an install whose sprites were pushed back to the shipped defaults recolors
 from `team`).
+
+## D19 — Ground tiles are one TileMapLayer per texture, and their order is the author's
+
+**Decision:** a new map scaffolds **eight** ground layers — `Ground`, `Grass`,
+`Grass Dark`, `Mud`, `Brick Old`, `Brick`, `Brick Square`, `Water` — all pointing
+at the shipping maps' **one** ground TileSet, with `Water` translucent
+(`modulate.a ≈ 0.5`) as the shipping maps draw it. The editors no longer carry a
+hard-coded ground/walls/trees brush trio: they list whatever the map actually has
+(`TileBrush.paintable_layers` — the `TileMapLayer` children of `tiles/ground` in
+tree order, then the two contract layers), and the author reorders a ground layer
+with Move layer up/down, which is `move_child` among `tiles/ground`'s children,
+one undo step. `tiles/walls/Walls` and `tiles/trees/Trees` are never movable. The
+validator still requires the three contract layers, but for the rest of
+`tiles/ground` it checks **shape only** (right type, `tile_set` assigned) and
+says nothing about how many layers there are or what order they sit in.
+
+**Why:** the three shipping maps already have this layer set — the author paints
+`Grass`/`Mud`/`Water` as separate layers, `Water` last so it reads as water over
+the ground under it — while `map_scaffold.gd` produced only `Ground`, so a New map
+did not match a shipped one and the per-texture structure had to be built by
+hand. Godot draws a container's children in **tree order** and `PackedScene.pack()`
+saves that order, so node order *is* the map's draw order and is already
+persistent: reordering needs a `move_child` call and nothing else, and a saved
+map reloads in the arrangement the author left it in (pinned through the
+`map_store` roundtrip). Two alternatives were rejected. (1) *One TileSet per
+layer*, each holding a single atlas source: the ground TileSet carries 7 terrains
+and 1516 peering-bit entries, and terrain matching works only **within one
+layer**, so splitting the atlases across TileSets would mean replicating those
+terrain definitions per layer and would stop grass↔mud↔brick transitions blending,
+buying a narrower tile dropdown for a real loss in how the map looks. Sharing one
+TileSet keeps every layer able to paint any ground tile — the split is about
+which layer a stroke lands on and what covers what, which is exactly what the
+pick list already chooses. (2) *An exported `layer_order` array on `BaseMap`*: a
+second source of truth for an order the tree already holds and already saves,
+free to drift out of agreement with what actually draws.
+
+**Consequences:** the tile tools' API changed shape — `TileBrush.BRUSHES` and
+`layer_for_brush()` are gone (replaced by `GROUND_CONTAINER`, `CONTRACT_LAYERS`,
+`paintable_layers`, `layer_for_path`, `layer_index`, `layer_move_target`,
+`move_layer`), `walls_guard_message()` now takes the entry's **kind** rather than
+a brush key, and both editors expose `selected_layer_path()` /
+`selected_layer_kind()` instead of `selected_brush()`. `kind` is read off the pick
+entry instead of derived from a name, so a ground layer called `Walls` cannot
+confuse the guard. A hand-made map with a non-`TileMapLayer` node in
+`tiles/ground` is now a validation error, because the editors would otherwise
+offer it as a layer they then refuse to paint. Two engine notes this work
+depended on, both probed on 4.7.2: the accessor is `Node.get_index()` —
+`get_index_in_parent()` does not exist (`has_method` is false, pinned by
+`tests/unit/test_tile_brush_logic.gd::_test_ground_order_watch`), and calling it
+is not a silent `null`: the failed dynamic call prints a `SCRIPT ERROR` — which
+this suite treats as a failure — and aborts the function, whose caller then
+receives the default `0`, and a `0` handed to `move_child` means "move to the
+top". (The `int(null) == 0` phrasing an earlier draft used is wrong twice over:
+the abort happens before any conversion, and `int(null)` is itself a script
+error.) So
+the reorder maths targets the **neighbour layer's** index, which is also what
+makes a move one slot in the order the author sees even when a stray node sits
+between two layers; and `OptionButton.select()` does not emit `item_selected`, so
+picker-side state (the Move buttons) is rebuilt by `refresh_tile_picker()` rather
+than by a selection change, headless or otherwise. The undo recipe is exactly
+reversible because the action records `move_child(layer, neighbour_index)` as do
+and `move_child(layer, <index before the move>)` as undo — and the move is
+performed BY that do method (both undo managers execute their do-methods at
+`commit_action()`, which is how the dock's lane and building edits already work),
+so nothing applies the move twice.
+Pinned by `tests/unit/test_tile_brush_logic.gd` (`_test_layer_discovery`,
+`_test_layer_reorder`, `_test_ground_order_watch`, `_test_move_refusal_note`),
+`tests/unit/test_map_editor.gd` (`_test_scaffold_ground_layers`, the `tiles/ground`
+shape checks in `_test_contract_gaps`), `tests/unit/test_map_store.gd` (a reorder
+survives save/load) and `tests/unit/test_map_editor_tools.gd` (`_test_layer_reorder`:
+gating, the refusal note logged per state change, selection kept by path, dropdown
+follows the tree, one undo per move, a refused move changes nothing, an open stroke
+committed first).
+
+**Two things the review pass added, both because "it works when the editor did it"
+is not the same as "it works when the author did it".**
+
+*(a) The Godot dock's pick list follows the tree, whatever changed it.* The runtime
+editor owns its undo stack, so its refresh hangs off `undo()`/`redo()`. The dock does
+not: Ctrl+Z there is the editor's, and a hand drag of the layer in the Scene tree dock
+is the author's. Refreshing only on mode-entry and on the dock's own Move left the
+dropdown listing an order the map would not draw in — with live-looking Move buttons —
+while painting stayed correct, which is the worst kind of stale UI because it is
+half-truthful. `EditorPlugin` extends Resource, so there is no `_process` to poll from
+(probed); the hook is `Node.child_order_changed`, which 4.7.2 exposes as a **signal**
+(there is no `tree_order_changed`), emitted by `move_child` (and by `add_child` /
+`remove_child`, but not by a no-op move) with the new order already visible inside the
+handler. The dock watches the edited scene's `tiles/ground` container and rebinds the
+watch per scene; the plugin funnels `_edit`, `scene_changed` and `scene_closed` into
+one `_sync_dock_to_scene` that refreshes once per scene ROOT — `_edit` because it is
+the reliable "the edited object changed" hook (`scene_changed` is documented for a
+scene that has just been opened, not for switching between two already-open tabs), and
+`scene_closed` DEFERRED, because that signal fires while the closing scene is still in
+the tree and reading it immediately would rebind the watch to a container about to be
+freed. Polling was the other option and was rejected: it re-reads the tree every frame
+to catch something the engine already announces.
+
+*(b) A greyed Move button is explained, not just greyed.* The acceptance wording
+wanted "button greyed AND the host saying so in the log", and a disabled Godot Button
+never emits `pressed` from a click — so a real click on a greyed button logged nothing,
+and only a test that emits the signal could reach the host's refusal. Rather than
+choose between greying (good default) and a live-but-refusing button (log-only),
+`TileBrush.move_refusal_note()` computes the reason from the **same pick-list snapshot**
+the greying uses — so the note and the buttons cannot disagree — and both editors log it
+when the selection lands, once per state change rather than once per click. The hosts'
+`pressed`-path refusals still log `REFUSED:` for a request that arrives anyway. What
+the note is derived from is a pick entry, so `kind` (from the tree) decides and a ground
+layer someone named `Walls` is still movable.
+
+Manual residue: the dock's reorder and the editor's feel under a live cursor
+(`plans/M7.md`).
