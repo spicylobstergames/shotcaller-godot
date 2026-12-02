@@ -62,6 +62,7 @@ func run(harness) -> void:
 	if _booted(harness, editor):
 		_test_mode_panel(harness, editor)
 		_test_mirror_toggle(harness, editor)
+		_test_layer_reorder(harness, editor)
 		_test_move_building(harness, editor)
 		_test_move_lane_point(harness, editor)
 		_test_move_wiring(harness, editor)
@@ -189,7 +190,7 @@ func _test_mode_panel(harness, editor) -> void:
 	# The pickers stay ALIVE across mode switches (only visibility toggles).
 	harness.check(ui.selected_lane_name() != "",
 			"the lane picked in Lanes mode survives the switch (building placement needs it)")
-	harness.check(ui.selected_brush() != "", "the brush picker stays alive while TileTools hides")
+	harness.check(ui.selected_layer_path() != "", "the layer picker stays alive while TileTools hides")
 
 	# An active TOOL mode drops on a map install; Map mode is the exception.
 	ui.new_map_requested.emit()
@@ -247,12 +248,18 @@ func _test_mode_panel(harness, editor) -> void:
 func _test_mirror_toggle(harness, editor) -> void:
 	var map: Node = editor.map_root
 	var ui = ui_of(editor)
-	var ground: TileMapLayer = TileBrush.layer_for_brush(map, "ground")
-	harness.check(ground != null, "the ground brush resolves to a TileMapLayer")
+	var ground: TileMapLayer = TileBrush.layer_for_path(map, "tiles/ground/Ground")
+	harness.check(ground != null, "the map's base ground layer resolves through tiles/ground")
 	if ground == null:
 		return
 	ui.mode_requested.emit("tile")
 	harness.check(editor.mode == "tile", "Tiles mode is active for stroke tests")
+	# Pick the BASE ground layer explicitly: this test is about mirror twins, not
+	# about which layer a stroke lands on, and a scaffolded map now offers eight
+	# ground layers to choose between.
+	_select_layer(ui, "tiles/ground/Ground")
+	harness.check(ui.selected_layer_path() == "tiles/ground/Ground",
+			"the layer dropdown decides which layer the clicks paint")
 
 	# A fixed off-center target on the 64px lane grid, expressed in the ground
 	# layer's own space and projected to a viewport point — no dependency on
@@ -719,6 +726,183 @@ func _test_building_team_colors(harness, editor) -> void:
 
 
 # ---------------------------------------------------------------------------
+# Layer picker and reorder: the Tiles panel lists the map's OWN layers in the
+# map's own draw order (Godot draws a container's children in tree order), Move
+# layer up/down reorders a GROUND layer only, each move is one undo action, and
+# the dropdown is rebuilt from the tree after every move/undo/redo so what the
+# author sees is what the map will draw. A real mouse click cannot be simulated
+# headless (tests/COVERAGE.md), so the buttons' enabled state and their `pressed`
+# wiring are driven directly.
+# ---------------------------------------------------------------------------
+
+func _test_layer_reorder(harness, editor) -> void:
+	var map: Node = editor.map_root
+	var ui = ui_of(editor)
+	if map == null or ui == null:
+		harness.check(false, "the layer-reorder test needs a map and its UI")
+		return
+	var ground_container: Node = map.get_node("tiles/ground")
+	var ground_count: int = Scaffold.GROUND_LAYERS.size()
+
+	editor._set_mode("")
+	ui.mode_requested.emit("tile")
+	harness.check(editor.mode == "tile", "Tiles mode is active for the layer tests")
+
+	# 1. The dropdown IS the map's layer list, in the map's draw order.
+	harness.check_equal(ui._layer_option.item_count, ground_count + 2,
+			"the layer picker lists one entry per ground texture, then Walls, then Trees")
+	var listed: Array[String] = []
+	for i in ui._layer_option.item_count:
+		listed.append(ui._layer_option.get_item_text(i))
+	harness.check_equal(listed, _map_layer_names(map), "the dropdown's items are the map's paintable layers in draw order")
+	harness.check_equal(ui.selected_layer_path(), "tiles/ground/Ground",
+			"the base ground layer is selected by default (it is the map's first layer)")
+	harness.check_equal(ui.selected_layer_kind(), "ground", "and its kind is reported for the walls guard and the log")
+
+	# 2. The Move buttons are greyed exactly where a move would do nothing — AND the
+	#    reason reaches the log. That second half matters because a disabled Godot
+	#    Button never emits `pressed` from a real click: greying alone would leave
+	#    the author staring at a dimmed button with no explanation. The reason is
+	#    reported when the selection lands, once per STATE, not once per click.
+	harness.check(ui._move_up_button.disabled, "the first ground layer cannot move up: the button is greyed")
+	harness.check(not ui._move_down_button.disabled, "but it can move down")
+	var log_before_mud := String(ui._log.text)
+	_select_layer(ui, "tiles/ground/Mud")
+	harness.check(not ui._move_up_button.disabled and not ui._move_down_button.disabled,
+			"a ground layer in the middle can move either way")
+	harness.check_equal(String(ui._log.text), log_before_mud,
+			"a layer that can move both ways is selected without a word about it")
+	_select_layer(ui, "tiles/ground/Water")
+	harness.check(not ui._move_up_button.disabled and ui._move_down_button.disabled,
+			"the last ground layer can move up but not down")
+	harness.check(_last_log_line(ui).contains("Move down disabled"),
+			"and the greyed Move down says why, out loud, in the log")
+	harness.check(_last_log_line(ui).contains("Move up works"),
+			"naming the direction that still works, not only the one that does not")
+	_select_layer(ui, "tiles/walls/Walls")
+	harness.check(ui._move_up_button.disabled and ui._move_down_button.disabled,
+			"Walls is a contract layer (gameplay reads it by name), so it never moves")
+	harness.check(_last_log_line(ui).contains("contract layer"),
+			"and the reason on screen is the contract, not an index in a list")
+	_select_layer(ui, "tiles/trees/Trees")
+	harness.check(ui._move_up_button.disabled and ui._move_down_button.disabled,
+			"and neither does Trees")
+	harness.check(_last_log_line(ui).contains("by name"),
+			"the same reason, reported for the layer actually selected now")
+	var log_before_repeat := String(ui._log.text)
+	_select_layer(ui, "tiles/trees/Trees")
+	harness.check_equal(String(ui._log.text), log_before_repeat,
+			"selecting the same unmovable layer again does not repeat the note")
+	_select_layer(ui, "tiles/ground/Ground")
+	harness.check(_last_log_line(ui).contains("Move up disabled"),
+			"Ground is the other end of the run, so landing on it explains the greyed Move up")
+
+	# 3. The move itself, through the button's own `pressed` wiring.
+	var before := _ground_child_names(ground_container)
+	ui._move_down_button.pressed.emit()
+	var after := _ground_child_names(ground_container)
+	harness.check_equal(after[0], "Grass", "Move layer down drew Grass first")
+	harness.check_equal(after[1], "Ground", "… and Ground took Grass's slot")
+	harness.check_equal(ui.selected_layer_path(), "tiles/ground/Ground",
+			"the moved layer stays selected: the pick list keeps the selection by PATH, not index")
+	harness.check_equal(ui._layer_option.get_item_text(0), "Grass",
+			"and the dropdown was rebuilt from the tree, so it shows the new order")
+	harness.check(not ui._move_up_button.disabled and not ui._move_down_button.disabled,
+			"Ground is now in the middle, so both directions are live again")
+
+	# 4. One undo action per move, and the dropdown follows the undone tree — a
+	# pick list that kept the old order would make the next stroke paint the
+	# wrong layer.
+	editor.undo()
+	harness.check_equal(_ground_child_names(ground_container), before,
+			"one undo restores the exact child order (move_child back to the captured index)")
+	harness.check_equal(ui._layer_option.get_item_text(0), "Ground", "the dropdown followed the undo")
+	editor.redo()
+	harness.check_equal(_ground_child_names(ground_container), after, "redo re-applies the move")
+	editor.undo()
+	harness.check_equal(_ground_child_names(ground_container), before,
+			"and the map is left in its original order for the tests that follow")
+
+	# 5. The host refuses on its own, not just through greyed buttons: pressing
+	# the Move up wiring while the first ground layer is selected must change
+	# nothing and must say why. (A disabled Button still emits `pressed` when a
+	# test emits it, which is what makes this guard testable headless.)
+	_select_layer(ui, "tiles/ground/Ground")
+	harness.check(ui._move_up_button.disabled, "the first ground layer has Move up greyed")
+	var before_illegal := _ground_child_names(ground_container)
+	ui._move_up_button.pressed.emit()
+	harness.check_equal(_ground_child_names(ground_container), before_illegal,
+			"and emitting it anyway moves nothing: the refusal is the host's, not just the UI's")
+	harness.check(_has_log(ui, "REFUSED"), "a refused move says why in the log")
+
+	# 6. An open stroke is its own undo step: a reorder commits it first, so
+	# Ctrl+Z after a move never unwinds half a paint stroke.
+	_select_layer(ui, "tiles/ground/Grass")
+	var painted_layer: TileMapLayer = TileBrush.layer_for_path(map, "tiles/ground/Grass")
+	var cells := TileBrush.paint_cells_for_local(painted_layer, Vector2(128, 128), _map_tile_px(map))
+	editor._handle_tile_input(_click(_viewport_of(editor, painted_layer, cells[0]), true))
+	harness.check(not editor._stroke.is_empty(), "a paint stroke is open")
+	ui._move_up_button.pressed.emit()
+	harness.check(editor._stroke.is_empty(), "the reorder commits the open stroke before it moves anything")
+	harness.check_equal(_ground_child_names(ground_container)[0], "Grass",
+			"Grass moved up one slot past Ground")
+	harness.check_equal(_ground_child_names(ground_container)[1], "Ground", "and Ground took its old slot")
+	editor.undo()  # undo the move, leaving the paint stroke in history below it
+	harness.check_equal(_ground_child_names(ground_container), before_illegal, "that move undoes too")
+	# Put the painted cells back so later tests start from a clean scaffold.
+	for cell in cells:
+		painted_layer.erase_cell(cell)
+		painted_layer.erase_cell(TileBrush.mirrored_cell(cell, TileBrush.cell_size_of(painted_layer),
+				TileBrush.mirror_size_for(painted_layer)))
+	editor._set_mode("")
+
+
+# Pick a layer in the dropdown by its PATH (the pick list is the map's order, so
+# an index is not a stable address once layers are reordered) and then run the
+# same rebuild a real click triggers: OptionButton.select() does NOT emit
+# item_selected (probed on 4.7.2), so without this the picker-side state — the
+# Move buttons — would stay as the previous selection left it.
+func _select_layer(ui, path: String) -> void:
+	for i in ui._layer_option.item_count:
+		if ui._layer_option.get_item_metadata(i) == path:
+			ui._layer_option.select(i)
+			ui.refresh_tile_picker()
+			return
+
+
+
+func _map_layer_names(map: Node) -> Array[String]:
+	var names: Array[String] = []
+	for entry in TileBrush.paintable_layers(map):
+		names.append(String(entry["name"]))
+	return names
+
+
+func _ground_child_names(container: Node) -> Array[String]:
+	var names: Array[String] = []
+	for child in container.get_children():
+		if child is TileMapLayer:
+			names.append(child.name)
+	return names
+
+
+func _has_log(ui, needle: String) -> bool:
+	return needle in String(ui._log.text)
+
+
+# The newest line the editor logged. `log_line()` ends every line with "\n", so the
+# last element of a split is empty and the newest line is the one before it. Used
+# where the test must know WHICH thing the editor said last, not merely that it
+# said it at some point.
+func _last_log_line(ui) -> String:
+	var lines: Array = String(ui._log.text).split("\n")
+	for i in range(lines.size() - 1, -1, -1):
+		if String(lines[i]).strip_edges() != "":
+			return String(lines[i])
+	return ""
+
+
+# ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
@@ -820,6 +1004,16 @@ func _map_tile_px(map: Node) -> int:
 	if (raw is int or raw is float) and raw > 0:
 		return int(raw)
 	return 64
+
+
+# The viewport point at the CENTRE of one layer cell (the layer's node->viewport
+# transform applied to the middle of the cell), so a synthetic click never
+# depends on where the camera happened to center the view.
+func _viewport_of(editor, layer: TileMapLayer, cell: Vector2i) -> Vector2:
+	var canvas: Transform2D = editor.get_viewport().get_canvas_transform()
+	var step := Vector2(TileBrush.cell_size_of(layer))
+	return LaneLogic.viewport_to_node_xform(layer, canvas) * (Vector2(cell) * step + step * 0.5)
+
 
 
 func _all_cells_empty(layer: TileMapLayer, cells: Array[Vector2i]) -> bool:

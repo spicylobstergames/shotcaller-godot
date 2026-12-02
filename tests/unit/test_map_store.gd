@@ -117,7 +117,7 @@ func _test_roundtrip(harness) -> void:
 	BuildingLogic.apply_building_meta(church, "church", "blue", "mid")
 	blue.add_child(church)
 
-	var walls: TileMapLayer = TileBrush.layer_for_brush(map, "walls")
+	var walls: TileMapLayer = TileBrush.layer_for_path(map, TileBrush.CONTRACT_LAYERS["walls"])
 	var tiles: Array[Dictionary] = TileBrush.list_layer_tiles(walls)
 	harness.check(not tiles.is_empty(), "the walls layer offers paintable tiles")
 	var source_id := -1
@@ -126,6 +126,14 @@ func _test_roundtrip(harness) -> void:
 		source_id = tiles[0].source_id
 		atlas = tiles[0].atlas_coords
 		walls.set_cell(_WALLS_CELL, source_id, atlas, 0)
+
+	# An author's reorder (the editors' Move layer up / Move down): the tree order
+	# of tiles/ground IS the map's draw order, and it has to survive the save or
+	# an arrangement is lost the moment the map is reloaded.
+	harness.check(TileBrush.move_layer(map, "tiles/ground/Water", -1),
+			"a ground layer can be reordered before saving")
+	var reordered := _layer_names(map)
+	harness.check_equal(reordered[6], "Water", "Water moved up one slot in the saved order")
 
 	harness.check_equal(MapStore.save_map(map, _TMP), OK, "save_map writes the map")
 	harness.check(FileAccess.file_exists(MapStore.path_for(_TMP)),
@@ -167,10 +175,26 @@ func _test_roundtrip(harness) -> void:
 		harness.check_equal(layer.get_cell_atlas_coords(_WALLS_CELL), atlas,
 				"the painted walls cell keeps its atlas coords")
 
+	var reloaded_layers := _layer_names(reloaded)
+	harness.check_equal(reloaded_layers, reordered,
+			"the reordered ground layers keep their order through save/load (PackedScene saves the tree order, which IS the draw order)")
+	harness.check_equal(reloaded_layers[reloaded_layers.size() - 2], "Walls",
+			"the walls contract layer still follows every ground layer in the reloaded map")
+	harness.check_equal(reloaded_layers[reloaded_layers.size() - 1], "Trees",
+			"and trees is still last")
+
 	var after: Array = Validator.new().validate(reloaded)
 	harness.check(_errors(after).is_empty(),
 			"the reloaded edited map still validates (%s)" % _describe(after))
 	reloaded.free()
+
+
+# The map's paintable layer names, in the map's own draw order.
+func _layer_names(map: Node) -> Array[String]:
+	var names: Array[String] = []
+	for entry in TileBrush.paintable_layers(map):
+		names.append(String(entry["name"]))
+	return names
 
 
 # ---------------------------------------------------------------------------

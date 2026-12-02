@@ -11,13 +11,17 @@ extends Node2D
 # two authoring modes instead of a separate Move tool: in Lanes mode a
 # right-press grabs and drags a lane point, in Buildings mode a right-press
 # grabs and drags a building, each drag one undo action. Tiles keeps its own
-# left-paint / right-erase contract. The tools share the dock's
-# editor-free logic (lane_logic / building_logic / tile_brush_logic /
-# map_scaffold / map_validator, all RefCounted). What the dock gets from the
-# editor — UndoRedo, a canvas, a selection, click→world math — is rebuilt here:
-# undo_redo := UndoRedo.new(), its own Camera2D, an explicit "current tool mode"
-# instead of EditorInterface selection, and get_viewport().get_canvas_transform()
-# instead of the editor-only get_global_canvas_transform() (identity at runtime).
+# left-paint / right-erase contract, and paints whichever TileMapLayer the Tiles
+# panel selects from a list that mirrors the map's own draw order — a new map
+# scaffolds one ground layer per texture, and Move layer up/down reorders one
+# (also one undo action, and saved with the map because PackedScene saves the
+# tree order). The tools share the dock's editor-free logic (lane_logic /
+# building_logic / tile_brush_logic / map_scaffold / map_validator, all
+# RefCounted). What the dock gets from the editor — UndoRedo, a canvas, a
+# selection, click→world math — is rebuilt here: undo_redo := UndoRedo.new(),
+# its own Camera2D, an explicit "current tool mode" instead of EditorInterface
+# selection, and get_viewport().get_canvas_transform() instead of the editor-only
+# get_global_canvas_transform() (identity at runtime).
 #
 # Godot 4.7 note: UndoRedo (the runtime class) takes a Callable —
 # add_do_method(node.method.bind(args)) — the (object, "method", args) form the
@@ -95,6 +99,8 @@ func _connect_ui() -> void:
 	ui.lane_selected.connect(_sync_overlay)
 	ui.undo_requested.connect(undo)
 	ui.redo_requested.connect(redo)
+	# Reorder the selected ground layer in the map's draw order (-1 up, +1 down).
+	ui.layer_move_requested.connect(_on_layer_move)
 
 
 # ---------------------------------------------------------------------------
@@ -583,6 +589,55 @@ func _handle_tile_input(event: InputEvent) -> void:
 
 
 # ---------------------------------------------------------------------------
+# Layer order: a ground layer's slot among tiles/ground's children IS the map's
+# draw order (Godot draws a container's children in tree order), so Move layer
+# up/down is a draw-order edit — and PackedScene saves that tree order, which is
+# how an author's arrangement survives save/load through map_store.gd. Walls and
+# Trees are never offered: gameplay reads them by name (base_map.gd @onready,
+# navigation.gd jump points) and their relative order is part of the map's look.
+# ---------------------------------------------------------------------------
+
+# TileBrush decides WHETHER a move is legal and WHERE the layer lands
+# (layer_move_target is the same computation move_layer acts on); the move itself
+# is performed by the action's do Callable, because the runtime UndoRedo executes
+# its do Callables at commit_action() — the same reason a stroke applies its own
+# ops. Performing it here too would move the layer twice. The pair is exactly
+# reversible: do = move to the neighbour's index, undo = move back to the index
+# the layer had before.
+#
+# INDICES are exact here because nothing in this editor changes tiles/ground's
+# CHILDREN — it paints cells and reorders layers, never adds or removes a layer —
+# so the only way to disturb the recorded slot is to undo actions out of order.
+# (The Godot dock has the same recipe and the same caveat; there a hand edit in the
+# Scene tree dock between a move and its Ctrl+Z lands the layer on whatever slot the
+# recorded number points at now, and Godot clamps an out-of-range index silently —
+# probe: move_child(A, 3) among 3 children appends with no error.)
+func _on_layer_move(delta: int) -> void:
+	_commit_pending()
+	if map_root == null:
+		ui.log_line("REFUSED: no map to reorder.")
+		return
+	var path := ui.selected_layer_path()
+	var target := TileBrush.layer_move_target(map_root, path, delta)
+	if target < 0:
+		ui.log_line(("REFUSED: '%s' cannot move %s — only the tiles/ground layers reorder, "
+				+ "and only when they are not already at that end.") % [
+						path if path != "" else "no layer", "up" if delta < 0 else "down"])
+		return
+	var layer := TileBrush.layer_for_path(map_root, path)
+	var container := layer.get_parent()
+	var original := layer.get_index()  # BEFORE the move: this is what undo restores
+	undo_redo.create_action("Move layer up" if delta < 0 else "Move layer down")
+	undo_redo.add_do_method(container.move_child.bind(layer, target))
+	undo_redo.add_undo_method(container.move_child.bind(layer, original))
+	undo_redo.commit_action()  # executes the do Callable: the move happens here
+	ui.log_line("%s: tiles/ground slot %d -> %d" % [layer.name, original, layer.get_index()])
+	# Re-reads the pick list so the dropdown shows the new order and the Move
+	# buttons grey out correctly at either end; it keeps this layer selected.
+	ui.refresh_tile_picker()
+
+
+# ---------------------------------------------------------------------------
 # Right-click move (M6): Lanes mode drags lane points, Buildings mode drags
 # buildings. One undo action per drag; the left button stays the tool's own
 # add/place action.
@@ -824,19 +879,21 @@ func _drag_move(viewport_pos: Vector2) -> void:
 
 
 func _paint_at(viewport_pos: Vector2, erase: bool) -> void:
-	var brush := ui.selected_brush()
-	var layer := TileBrush.layer_for_brush(map_root, brush)
+	var path := ui.selected_layer_path()
+	var layer := TileBrush.layer_for_path(map_root, path)
 	if layer == null:
-		ui.log_line("REFUSED: no TileMapLayer for brush '%s'." % brush)
+		# Covers an empty map (the picker reads "no layers") and a hand-made map
+		# with a node under tiles/… that is not a TileMapLayer.
+		ui.log_line("REFUSED: no TileMapLayer at '%s'." % path)
 		return
-	# The brush dropdown is live: it can change while a button is held. Close the
+	# The layer dropdown is live: it can change while a button is held. Close the
 	# stroke so the new layer gets its own undo action and its own walls guard
 	# instead of silently bypassing both mid-drag.
 	if not _stroke.is_empty() and layer != _stroke.get("layer"):
 		_commit_pending()
 	var cell_size := TileBrush.cell_size_of(layer)
 	if cell_size == Vector2i.ZERO:
-		ui.log_line("REFUSED: the '%s' TileSet has no cell size." % brush)
+		ui.log_line("REFUSED: the '%s' TileSet has no cell size." % path)
 		return
 	# Erase needs no tile; painting does. Checked before the stroke opens so a
 	# misconfigured picker never leaves an empty undo action hanging.
@@ -846,11 +903,13 @@ func _paint_at(viewport_pos: Vector2, erase: bool) -> void:
 		return
 
 	if _stroke.is_empty():
-		if brush == "walls":
-			var guard := TileBrush.walls_guard_message(map_root, brush, layer)
-			if guard != "":
-				ui.log_line(guard)
-				return
+		# The guard decides by KIND (only the walls layer is guarded — the ground
+		# layers all share an 8px TileSet, trees are 24px, and both legitimately
+		# differ from tile_size).
+		var guard := TileBrush.walls_guard_message(map_root, ui.selected_layer_kind(), layer)
+		if guard != "":
+			ui.log_line(guard)
+			return
 		# The UndoRedo action is NOT opened here: it is created at commit. The
 		# runtime UndoRedo has no cancel_action() (editor-only API), so a stroke
 		# that ends without touching a cell must never have opened one. Ops

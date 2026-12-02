@@ -59,8 +59,9 @@ const MODE_TOOLTIPS := {
 	"building": "Left-click places the selected building under the selected team. "
 			+ "Right-click drag moves a placed building. Escape exits.",
 	"map": "File operations for the map being edited: open, save, validate, play, exit.",
-	"tile": "Left-click paints the selected tile, right-click erases, drag works. "
-			+ "Escape exits.",
+	"tile": "Pick the layer the clicks paint (listed in the map's draw order), then "
+			+ "left-click paints the selected tile, right-click erases, drag works. "
+			+ "Move layer up/down reorders a ground layer. Escape exits.",
 }
 
 signal new_map_requested
@@ -78,6 +79,11 @@ signal new_lane_requested
 signal lane_selected(lane_name: String)
 signal undo_requested
 signal redo_requested
+# Reorder the SELECTED ground layer in the map's draw order: -1 moves it up one
+# slot in tiles/ground, +1 moves it down. The host does the move (and its undo
+# action); this file only asks. Walls and Trees are contract layers and are
+# never offered for a move.
+signal layer_move_requested(delta: int)
 
 # The map whose lanes/tiles fill the lane and tile pickers (set by the host;
 # null when there is no map yet).
@@ -88,7 +94,9 @@ var _name_entry: LineEdit
 var _lane_option: OptionButton
 var _building_option: OptionButton
 var _team_option: OptionButton
-var _brush_option: OptionButton
+var _layer_option: OptionButton
+var _move_up_button: Button
+var _move_down_button: Button
 var _tile_option: OptionButton
 var _block_option: OptionButton
 var _mirror_toggle: Button
@@ -101,6 +109,14 @@ var _mode_tools: Dictionary[String, Control] = {}
 
 var _block_values: Array[int] = []
 var _picker_tiles: Array[Dictionary] = []
+# TileBrush.paintable_layers() of the current map, in the map's own draw order:
+# {"path", "name", "kind"}. The layer dropdown mirrors it 1:1, so what the
+# author sees IS the map's order — including any order they reordered to.
+var _picker_layers: Array[Dictionary] = []
+# The last "these Move buttons are disabled because…" note this panel logged, so the
+# same state is only ever reported once (#_report_move_refusal).
+var _last_move_note := ""
+
 
 
 func _ready() -> void:
@@ -286,15 +302,43 @@ func _fill_tile_tools(box: VBoxContainer) -> void:
 			+ "matching the scaffold's symmetric look (the M3 dock contract). Turn off "
 			+ "to author asymmetric maps.")
 	box.add_child(_mirror_toggle)
-	_brush_option = OptionButton.new()
-	_brush_option.tooltip_text = "Which TileMapLayer the clicks paint."
-	box.add_child(_brush_option)
-	for brush in TileBrush.BRUSHES.keys():
-		var brush_index := _brush_option.item_count
-		_brush_option.add_item(brush)
-		_brush_option.set_item_metadata(brush_index, brush)
-	_brush_option.select(0)
-	_brush_option.item_selected.connect(func(_index: int) -> void: refresh_tile_picker())
+	# The layer the clicks paint, listed IN THE MAP'S OWN DRAW ORDER (Godot draws
+	# a container's children in tree order). This replaced the old fixed
+	# ground/walls/trees brush trio: a new map now scaffolds one ground layer per
+	# texture, and which one a click lands on is the author's choice. Built empty
+	# here — refresh_tile_picker() fills it whenever a map is installed, a mode
+	# opens, or history moves.
+	_layer_option = OptionButton.new()
+	_layer_option.tooltip_text = ("Which TileMapLayer the clicks paint, listed in the map's "
+			+ "draw order: the tiles/ground layers (a new map starts with Ground, Grass, "
+			+ "Grass Dark, Mud, Brick Old, Brick, Brick Square, Water — all sharing one "
+			+ "ground TileSet), then Walls, then Trees.")
+	box.add_child(_layer_option)
+	_layer_option.item_selected.connect(func(_index: int) -> void: refresh_tile_picker())
+
+	# Reorder the selected ground layer. Move up/down are the ONLY structural edit
+	# offered: layers are not added or removed here. They are disabled unless the
+	# selection is a movable ground layer that is not already at that end.
+	var move_row := HBoxContainer.new()
+	move_row.name = "LayerMoveRow"
+	box.add_child(move_row)
+	_move_up_button = Button.new()
+	_move_up_button.text = "Move layer up"
+	# Godot draws a container's children in order, so an earlier slot draws
+	# BEHIND the layers that now come after it.
+	_move_up_button.tooltip_text = ("Draw this ground layer one slot earlier in tiles/ground: it ends up "
+			+ "behind the layers it used to cover. Undoable in one step, and the order is "
+			+ "saved with the map. Walls and Trees are gameplay contract layers and never "
+			+ "move, and the first ground layer has nothing above it.")
+	move_row.add_child(_move_up_button)
+	_move_up_button.pressed.connect(_request_layer_move.bind(-1))
+	_move_down_button = Button.new()
+	_move_down_button.text = "Move layer down"
+	_move_down_button.tooltip_text = ("Draw this ground layer one slot later in tiles/ground: it ends up "
+			+ "over the layers it used to sit behind. Undoable in one step, and the order is "
+			+ "saved with the map. The last ground layer has nothing below it.")
+	move_row.add_child(_move_down_button)
+	_move_down_button.pressed.connect(_request_layer_move.bind(1))
 
 	_block_option = OptionButton.new()
 	_block_option.tooltip_text = ("How many cells one click covers. The full-tile size "
@@ -305,6 +349,16 @@ func _fill_tile_tools(box: VBoxContainer) -> void:
 	_tile_option.tooltip_text = ("Tile to paint — (source, atlas) pairs of the layer's TileSet. "
 			+ "For walls, the source picks the team (0 = blue).")
 	box.add_child(_tile_option)
+	_update_layer_move_buttons()
+
+
+# The one place a layer move leaves this file: the host owns the node move and
+# its undo action, so this just reports the delta for the selected layer.
+func _request_layer_move(delta: int) -> void:
+	if selected_layer_path() == "":
+		return
+	layer_move_requested.emit(delta)
+
 
 
 func _add_button(parent: Control, text: String, signal_name: String, tooltip: String) -> Button:
@@ -459,31 +513,59 @@ func select_lane(lane_name: String) -> void:
 			return
 
 
-# Rebuild the tile and block pickers from the selected brush's layer. No map or
-# no layer (a hand-made map missing tiles/…): clear and disable, so the tile
-# tool refuses instead of painting into nothing. Called by the host on map
-# install, mode change and undo/redo, and by the brush dropdown itself — on
-# hidden controls on purpose, so the pickers are never stale.
+# Rebuild the LAYER picker from the map, then the tile and block pickers from
+# the selected layer. No map, or a map with no TileMapLayer under tiles/…:
+# clear and disable, so the tile tool refuses instead of painting into nothing.
+# Called by the host on map install, mode change, layer reorder and undo/redo,
+# and by the layer dropdown itself — on hidden controls on purpose, so the
+# pickers are never stale and the layer list always shows the map's CURRENT
+# draw order (undoing a move reorders the tree, and the dropdown must follow).
 func refresh_tile_picker() -> void:
 	# Preserve what the user picked when the list can offer it again: the host
 	# refreshes the picker after undo/redo and after map install, and resetting
-	# the tile mid-session would be a footgun.
+	# the tile or the layer mid-session would be a footgun.
 	var keep_tile: Dictionary = selected_tile()
+	var keep_layer := selected_layer_path()
 	var keep_block := -1
 	if not _block_values.is_empty():
 		keep_block = selected_block_cells()
+	_picker_layers = TileBrush.paintable_layers(map_root)
 	_picker_tiles = []
 	_block_values = []
+	_layer_option.clear()
 	_tile_option.clear()
 	_block_option.clear()
 
-	var layer: TileMapLayer = null
-	if map_root != null:
-		layer = TileBrush.layer_for_brush(map_root, selected_brush())
+	if _picker_layers.is_empty():
+		_layer_option.disabled = true
+		# Placeholder with no metadata, so selected_layer_path() reads "" and the
+		# host's refusal names the problem instead of painting nowhere.
+		_layer_option.add_item("no layers")
+		_tile_option.disabled = true
+		_tile_option.add_item("no tiles")
+		_block_option.disabled = true
+		_update_layer_move_buttons()
+		return
+
+	_layer_option.disabled = false
+	for entry in _picker_layers:
+		var layer_item := _layer_option.item_count
+		_layer_option.add_item(entry["name"])
+		_layer_option.set_item_metadata(layer_item, entry["path"])
+	var layer_selection := 0  # default: the first layer, which is the map's base layer
+	if keep_layer != "":
+		for i in _picker_layers.size():
+			if _picker_layers[i]["path"] == keep_layer:
+				layer_selection = i
+				break
+	_layer_option.select(layer_selection)
+
+	var layer: TileMapLayer = TileBrush.layer_for_path(map_root, selected_layer_path())
 	if layer == null:
 		_tile_option.disabled = true
 		_tile_option.add_item("no tiles")
 		_block_option.disabled = true
+		_update_layer_move_buttons()
 		return
 
 	_block_option.disabled = false
@@ -510,6 +592,11 @@ func refresh_tile_picker() -> void:
 	if _picker_tiles.is_empty():
 		_tile_option.disabled = true
 		_tile_option.add_item("no tiles")
+		# The Move buttons are about the LAYER, and the layer is still selected and
+		# still movable even when its TileSet has nothing to paint with (a layer
+		# someone just added in the Scene tree, no TileSet yet). Skipping this left
+		# them in the previous selection's state.
+		_update_layer_move_buttons()
 		return
 	_tile_option.disabled = false
 	for tile in _picker_tiles:
@@ -525,6 +612,54 @@ func refresh_tile_picker() -> void:
 				tile_selection = i
 				break
 	_tile_option.select(tile_selection)  # selected defaults to -1 until told otherwise
+	_update_layer_move_buttons()
+
+
+# Move up / Move down are offered only when they would actually do something:
+# the selection must be a ground layer (Walls and Trees are contract layers
+# gameplay reads by name, so their order is fixed) and it must not already be at
+# that end of tiles/ground. Ground layers are the FIRST entries of the pick
+# list (TileBrush.paintable_layers puts them there), so counting them is enough
+# to know the ends.
+func _update_layer_move_buttons() -> void:
+	if _move_up_button == null or _move_down_button == null:
+		return
+	var path := selected_layer_path()
+	var kind := selected_layer_kind()
+	var movable := kind == "ground" and path != ""
+	var first_ground := -1
+	var last_ground := -1
+	for i in _picker_layers.size():
+		if _picker_layers[i]["kind"] != "ground":
+			break  # contract layers come after every ground layer
+		if first_ground < 0:
+			first_ground = i
+		last_ground = i
+	# Read the index off THIS list, not off the tree: the dropdown is what the
+	# author is looking at, and a stale tree walk would enable a button that does
+	# nothing (or grey one that would work).
+	var selected_index := -1
+	if movable:
+		for i in _picker_layers.size():
+			if _picker_layers[i]["path"] == path:
+				selected_index = i
+				break
+	_move_up_button.disabled = not movable or selected_index <= first_ground
+	_move_down_button.disabled = not movable or selected_index >= last_ground
+	_report_move_refusal()
+
+
+# Say out loud what the greyed buttons mean. A disabled Godot Button never emits
+# `pressed` from a click, so without this the author sees a dimmed button and no
+# reason — the plan asks for the greying AND the host explaining it. Only reported
+# when the state CHANGES, so clicking through the dropdown does not refill the log.
+func _report_move_refusal() -> void:
+	var note := TileBrush.move_refusal_note(_picker_layers, selected_layer_path())
+	if note == _last_move_note:
+		return
+	_last_move_note = note
+	if note != "" and _log != null:
+		log_line(note)
 
 
 # ---------------------------------------------------------------------------
@@ -557,11 +692,29 @@ func selected_team() -> String:
 	return _team_option.get_item_text(_team_option.selected)
 
 
-func selected_brush() -> String:
-	if _brush_option == null or _brush_option.selected < 0 or _brush_option.selected >= _brush_option.item_count:
+# The selected layer's path ("tiles/ground/Mud", "tiles/walls/Walls"), or ""
+# when the picker is empty or disabled — the placeholder item carries no
+# metadata, so an empty map reads as "no layer" and the host refuses. The host
+# resolves the path with TileBrush.layer_for_path().
+func selected_layer_path() -> String:
+	if _layer_option == null or _layer_option.selected < 0 or _layer_option.selected >= _layer_option.item_count:
 		return ""
-	var metadata = _brush_option.get_item_metadata(_brush_option.selected)
+	var metadata = _layer_option.get_item_metadata(_layer_option.selected)
 	return metadata if metadata is String else ""
+
+
+# "ground" / "walls" / "trees" for the selected layer, read off the pick-list
+# entry rather than guessed from the name: TileBrush assigns kind by where the
+# layer lives, and the host needs it for the walls guard and the log wording.
+func selected_layer_kind() -> String:
+	var path := selected_layer_path()
+	if path == "":
+		return ""
+	for entry in _picker_layers:
+		if entry["path"] == path:
+			return entry["kind"]
+	return ""
+
 
 
 func selected_tile() -> Dictionary:

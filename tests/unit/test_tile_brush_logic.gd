@@ -3,12 +3,15 @@ extends RefCounted
 # =============================================================================
 # Tile brush logic tests (tests/unit/test_tile_brush_logic.gd)
 # =============================================================================
-# Covers addons/map_editor/tile_brush_logic.gd — the editor-free core of the
-# plugin's tile-painting mode: brush->layer resolution, editor-camera click
-# math, per-tile paint blocks, the mirror twin math (shared with the ported
-# mirror_tiles.gd), the walls cell-size guard, TileSet tile listing, and
-# paint/erase/state-restore primitives. The interactive stroke/undo layer is
-# editor-only and untestable headless.
+# Covers addons/map_editor/tile_brush_logic.gd — the editor-free core of tile
+# painting: layer DISCOVERY (the map's own tiles/ground children plus the walls
+# and trees contract layers), the reorder maths that makes a ground layer's
+# draw order the author's to change, editor-camera click math, per-tile paint
+# blocks, the mirror twin math (shared with the ported mirror_tiles.gd), the
+# walls cell-size guard, TileSet tile listing, and paint/erase/state-restore
+# primitives. The interactive stroke/undo layer is editor-only and untestable
+# headless; the pick lists that read these helpers are driven by
+# test_map_editor_tools.gd.
 # =============================================================================
 
 const TileBrush = preload("res://addons/map_editor/tile_brush_logic.gd")
@@ -16,8 +19,12 @@ const Scaffold = preload("res://addons/map_editor/map_scaffold.gd")
 
 
 func run(harness) -> void:
-	_test_layer_for_brush(harness)
+	_test_layer_discovery(harness)
+	_test_layer_reorder(harness)
+	_test_ground_order_watch(harness)
+	_test_move_refusal_note(harness)
 	_test_mirrored_cell(harness)
+
 	_test_mirror_size_for(harness)
 	_test_click_math(harness)
 	_test_paint_blocks(harness)
@@ -30,24 +37,48 @@ func run(harness) -> void:
 
 
 # ---------------------------------------------------------------------------
-# Brush -> layer resolution
+# Layer discovery: the editors paint whatever the map actually has
 # ---------------------------------------------------------------------------
 
-func _test_layer_for_brush(harness) -> void:
+func _test_layer_discovery(harness) -> void:
 	var map: Node = Scaffold.new().build_map()
+	var ground_n := Scaffold.GROUND_LAYERS.size()
+	var layers: Array[Dictionary] = TileBrush.paintable_layers(map)
 
-	harness.check_equal(TileBrush.layer_for_brush(map, "ground"), map.get_node("tiles/ground/Ground"),
-			"the ground brush resolves to the contract ground layer")
-	harness.check_equal(TileBrush.layer_for_brush(map, "walls"), map.get_node("tiles/walls/Walls"),
-			"the walls brush resolves to the contract walls layer")
-	harness.check_equal(TileBrush.layer_for_brush(map, "trees"), map.get_node("tiles/trees/Trees"),
-			"the trees brush resolves to the contract trees layer")
-	harness.check_equal(TileBrush.layer_for_brush(map, "water"), null,
-			"an unknown brush resolves to null")
-	harness.check_equal(TileBrush.layer_for_brush(null, "ground"), null,
+	harness.check_equal(layers.size(), ground_n + 2,
+			"a scaffolded map offers one layer per ground texture, then walls, then trees")
+	for i in ground_n:
+		harness.check_equal(layers[i]["name"], Scaffold.GROUND_LAYERS[i],
+				"ground layer %d is named the way the shipping maps name it" % i)
+		harness.check_equal(layers[i]["kind"], "ground", "'%s' is kind ground" % Scaffold.GROUND_LAYERS[i])
+		harness.check_equal(layers[i]["path"], "%s/%s" % [TileBrush.GROUND_CONTAINER, Scaffold.GROUND_LAYERS[i]],
+				"'%s' is addressed through tiles/ground" % Scaffold.GROUND_LAYERS[i])
+	harness.check_equal(layers[ground_n]["kind"], "walls", "walls follows every ground layer")
+	harness.check_equal(layers[ground_n + 1]["kind"], "trees", "trees comes last")
+
+	# The list IS the container's child order, because that order is what Godot
+	# draws in: there is no second ordering anywhere to keep in sync.
+	var children: Array = map.get_node(TileBrush.GROUND_CONTAINER).get_children()
+	var follows_tree := true
+	for i in ground_n:
+		follows_tree = follows_tree and children[i] == map.get_node(layers[i]["path"])
+	harness.check(follows_tree, "the ground half of the pick list is tiles/ground's own child order")
+
+	harness.check_equal(TileBrush.layer_for_path(map, "tiles/ground/Mud"), map.get_node("tiles/ground/Mud"),
+			"layer_for_path resolves a per-texture ground layer (name with no spaces)")
+	harness.check_equal(TileBrush.layer_for_path(map, "tiles/ground/Brick Old"), map.get_node("tiles/ground/Brick Old"),
+			"and one whose name contains a space")
+	harness.check_equal(TileBrush.layer_for_path(map, "tiles/ground/nope"), null,
+			"an unknown path resolves to null, so the editors log instead of painting nowhere")
+	harness.check_equal(TileBrush.layer_for_path(null, "tiles/ground/Ground"), null,
 			"a null map resolves to null")
+	harness.check_equal(TileBrush.layer_index(map, layers[ground_n]["path"]), ground_n,
+			"layer_index reports the pick-list position the editors grey their buttons from")
+	harness.check_equal(TileBrush.layer_index(map, "tiles/ground/nope"), -1,
+			"and -1 for a layer the map does not have")
 
-	# A node that exists but is not a TileMapLayer must not pass.
+	# A node that exists but is not a TileMapLayer must never reach a pick list
+	# the tile tool would then refuse to paint into.
 	var bare := Node2D.new()
 	var tiles := Node2D.new()
 	tiles.name = "tiles"
@@ -55,11 +86,232 @@ func _test_layer_for_brush(harness) -> void:
 	ground.name = "ground"
 	tiles.add_child(ground)
 	bare.add_child(tiles)
-	harness.check_equal(TileBrush.layer_for_brush(bare, "ground"), null,
-			"a non-TileMapLayer node under the contract path resolves to null")
+	harness.check_equal(TileBrush.paintable_layers(bare).size(), 0,
+			"a tiles/ground full of non-TileMapLayer nodes offers no layers")
+	harness.check_equal(TileBrush.layer_for_path(bare, "tiles/ground"), null,
+			"a non-TileMapLayer under the contract path resolves to null")
+	harness.check_equal(TileBrush.layer_for_path(map, TileBrush.GROUND_CONTAINER), null,
+			"the container itself is never a paintable layer")
+
+	var stray := Node2D.new()
+	stray.name = "Decor"
+	map.get_node(TileBrush.GROUND_CONTAINER).add_child(stray)
+	harness.check_equal(TileBrush.paintable_layers(map).size(), ground_n + 2,
+			"a stray non-TileMapLayer inside tiles/ground is not offered as a layer")
+	harness.check_equal(TileBrush.layer_for_path(map, "tiles/ground/Decor"), null,
+			"and cannot be painted")
 
 	map.free()
 	bare.free()
+
+
+# ---------------------------------------------------------------------------
+# Layer order: the tree order IS the draw order, and the author may change it
+# ---------------------------------------------------------------------------
+
+func _test_layer_reorder(harness) -> void:
+	var map: Node = Scaffold.new().build_map()
+	var expected := _expected_order()
+	var ground_n := Scaffold.GROUND_LAYERS.size()
+	harness.check_equal(_layer_names(map), expected, "a fresh scaffold draws in the shipping maps' order")
+
+	# Refusals first. layer_move_target is what the editors grey their buttons
+	# with, so it has to refuse exactly when move_layer refuses — a button that
+	# looks live and does nothing is the bug this pins.
+	harness.check_equal(TileBrush.layer_move_target(map, "tiles/ground/Ground", -1), -1,
+			"the first ground layer has nowhere to move up")
+	harness.check_equal(TileBrush.move_layer(map, "tiles/ground/Ground", -1), false,
+			"and move_layer refuses at the top of the ground run")
+	var water := "tiles/ground/Water"
+	harness.check_equal(TileBrush.layer_move_target(map, water, 1), -1,
+			"the last ground layer has nowhere to move down")
+	harness.check_equal(TileBrush.move_layer(map, water, 1), false,
+			"and move_layer refuses at the bottom of the ground run")
+	for contract in [TileBrush.CONTRACT_LAYERS["walls"], TileBrush.CONTRACT_LAYERS["trees"]]:
+		harness.check_equal(TileBrush.layer_move_target(map, contract, -1), -1,
+				"'%s' is a contract layer: gameplay reads it by name, so its order is fixed" % contract)
+		harness.check_equal(TileBrush.move_layer(map, contract, 1), false,
+				"and move_layer refuses it in both directions")
+	harness.check_equal(TileBrush.move_layer(map, "tiles/ground/nope", -1), false,
+			"a path the map does not have cannot move")
+
+	# A real move: Water steps up past Brick Square, and the pick list follows,
+	# because the list reads the tree and the tree is what Godot draws in.
+	var target := TileBrush.layer_move_target(map, water, -1)
+	var original: int = map.get_node(water).get_index()
+	harness.check(target >= 0, "Water can move up one paintable slot")
+	harness.check(TileBrush.move_layer(map, water, -1), "move_layer performs it")
+	var moved := _layer_names(map)
+	harness.check_equal(moved[ground_n - 2], "Water", "Water now draws one slot earlier")
+	harness.check_equal(moved[ground_n - 1], "Brick Square", "and Brick Square took Water's old slot")
+
+	# The undo recipe both editors commit — move_child back to the index the
+	# layer had BEFORE the move — restores the container exactly.
+	var container: Node = map.get_node(TileBrush.GROUND_CONTAINER)
+	container.move_child(map.get_node(water), original)
+	harness.check_equal(_layer_names(map), expected, "undoing with the captured original index is exact")
+
+	# Down then up is the identity, which is what Undo then Redo of a move needs.
+	harness.check(TileBrush.move_layer(map, "tiles/ground/Ground", 1), "Ground can move down")
+	harness.check(TileBrush.move_layer(map, "tiles/ground/Ground", -1), "and back up")
+	harness.check_equal(_layer_names(map), expected, "a move and its reverse leave the order untouched")
+
+	# A stray non-TileMapLayer between two ground layers must not skew the maths:
+	# the destination is the NEIGHBOURING PAINTABLE layer's index, not the
+	# layer's own index +/- 1, so a move is one slot in the order an author sees.
+	var stray := Node2D.new()
+	stray.name = "Decor"
+	container.add_child(stray)
+	container.move_child(stray, 5)  # … Brick Old, Decor, Brick …
+	var brick_old := "tiles/ground/Brick Old"
+	var own_index: int = map.get_node(brick_old).get_index()
+	harness.check_equal(own_index, 4, "Brick Old sits at child index 4 with Decor parked after it")
+	var down_target := TileBrush.layer_move_target(map, brick_old, 1)
+	harness.check_equal(down_target, 6, "its target is Brick's index (6), not own index + 1")
+	harness.check(TileBrush.move_layer(map, brick_old, 1), "and the layer still moves one paintable slot")
+	harness.check_equal(_layer_names(map).slice(4, 7), ["Brick", "Brick Old", "Brick Square"],
+			"the paintable order swapped by exactly one slot around the stray node")
+	container.move_child(map.get_node(brick_old), own_index)
+	harness.check_equal(_layer_names(map), expected, "the same undo recipe works with a stray node present")
+
+	map.free()
+
+
+# ---------------------------------------------------------------------------
+# The refusal note both editors log beside the greyed Move buttons
+# ---------------------------------------------------------------------------
+
+# Greyed buttons are silent: a disabled Godot Button never emits `pressed` from a
+# click, so the log has to carry the reason. It is computed from the PICK LIST (the
+# same snapshot the greying uses) rather than from a second tree walk, so the note
+# and the buttons cannot disagree — which is also why these assertions can feed the
+# function hand-built lists.
+func _test_move_refusal_note(harness) -> void:
+	var map: Node = Scaffold.new().build_map()
+	var layers: Array[Dictionary] = TileBrush.paintable_layers(map)
+	var ground_n := Scaffold.GROUND_LAYERS.size()
+
+	var first_note := TileBrush.move_refusal_note(layers, "tiles/ground/Ground")
+	harness.check(first_note.contains("Move up disabled"),
+			"the first ground layer is explained as an end-of-run refusal")
+	harness.check(first_note.contains("Move down works"),
+			"and the note says which direction is still open, not that the layer is stuck")
+	var last_note := TileBrush.move_refusal_note(layers, "tiles/ground/Water")
+	harness.check(last_note.contains("Move down disabled"),
+			"the last ground layer is explained the other way round")
+	harness.check_equal(TileBrush.move_refusal_note(layers, "tiles/ground/Grass"), "",
+			"a layer in the middle of the ground run has nothing to apologise for")
+
+	for contract in [TileBrush.CONTRACT_LAYERS["walls"], TileBrush.CONTRACT_LAYERS["trees"]]:
+		var note := TileBrush.move_refusal_note(layers, contract)
+		harness.check(note.contains("contract layer"),
+				"'%s' is explained by the contract, not by an index" % contract)
+		harness.check(note.contains("by name"),
+				"and the note names the reason gameplay cannot let it move")
+
+	harness.check_equal(TileBrush.move_refusal_note(layers, ""), "",
+			"nothing selected has no reason to report (the host's own refusal covers it)")
+	harness.check(TileBrush.move_refusal_note(layers, "tiles/ground/Gone").contains("not a layer"),
+			"a path the map no longer has is reported as such")
+	harness.check_equal(TileBrush.move_refusal_note([], "tiles/ground/Ground"), "",
+			"an empty pick list reports nothing — there is no selection to explain")
+
+	# A hand-made map with ONE ground layer: the ends are not a pair to explain,
+	# the layer has nothing on either side.
+	var solo: Array[Dictionary] = [{"path": "tiles/ground/Ground", "name": "Ground", "kind": "ground"}]
+	harness.check(TileBrush.move_refusal_note(solo, "tiles/ground/Ground").contains("only ground layer"),
+			"a lone ground layer is refused with the honest reason")
+	# kind, not the name, decides: a ground layer someone CALLED Walls is still a
+	# ground layer (paintable_layers derives kind from the tree), and a ground entry
+	# under a walls-looking path is still not a contract layer.
+	var named_walls: Array[Dictionary] = [
+		{"path": "tiles/ground/Ground", "name": "Ground", "kind": "ground"},
+		{"path": "tiles/ground/Walls", "name": "Walls", "kind": "ground"},
+		{"path": "tiles/ground/Grass", "name": "Grass", "kind": "ground"},
+	]
+	harness.check_equal(TileBrush.move_refusal_note(named_walls, "tiles/ground/Walls"), "",
+			"a ground layer named Walls is movable: kind comes from the tree, not the name")
+	harness.check(TileBrush.move_refusal_note(named_walls, "tiles/ground/Grass").contains("last tiles/ground layer"),
+			"and it is the layer at the end of the run that gets refused")
+
+	map.free()
+
+
+# ---------------------------------------------------------------------------
+# The engine hook the Godot dock follows the tree with (pinned here because the
+# dock is editor-only and is never instantiated headless)
+# ---------------------------------------------------------------------------
+
+# editor_dock.gd re-reads tiles/ground when the tree changes underneath it — an
+# editor-side Ctrl+Z / Ctrl+Y of a Move, or a hand reorder in the Scene tree dock —
+# by watching the container's child_order_changed. That only works if 4.7.2 exposes
+# it as a SIGNAL (the same name is also a virtual method, and a virtual method
+# alone would need a custom Node class the map does not have) and if it fires on
+# move_child, not only on add/remove. If this quietly stops being true, the dock's
+# dropdown starts showing an order the map will not draw in while painting still
+# works — precisely the half-failure a suite should catch.
+func _test_ground_order_watch(harness) -> void:
+	var root := Node.new()
+	var container := Node.new()
+	container.name = "ground"
+	root.add_child(container)
+	harness.check(container.has_signal("child_order_changed"),
+			"child_order_changed is a SIGNAL on 4.7.2, so a dock can watch a map's container without subclassing it")
+	harness.check(not container.has_signal("tree_order_changed"),
+			"there is no tree_order_changed signal to watch instead (the name that sounds obvious does not exist)")
+	harness.check(not container.has_method("get_index_in_parent"),
+			"and the reorder maths has to use get_index(): get_index_in_parent() is not a method here")
+
+	var fires: Array[String] = []
+	container.child_order_changed.connect(func() -> void:
+		var names: Array[String] = []
+		for child in container.get_children():
+			names.append(String(child.name))
+		fires.append(", ".join(names)))
+	for layer_name in ["A", "B", "C"]:
+		var child := Node.new()
+		child.name = layer_name
+		container.add_child(child)
+	harness.check_equal(fires.size(), 3, "each add_child reports itself to the watcher")
+	harness.check_equal(fires[-1], "A, B, C", "and a rebuild done inside the watcher sees the current children")
+
+	# The exact pair the production editors commit: do = move to the neighbour's
+	# index, undo = move back to the index captured before the move. Both halves
+	# have to reach the watcher, because Ctrl+Z and Ctrl+Y are editor-side.
+	var moved: Node = container.get_child(2)
+	var original: int = moved.get_index()
+	fires.clear()
+	container.move_child(moved, 1)
+	harness.check_equal(fires.size(), 1, "move_child reports the reorder (this is what a Move does)")
+	harness.check_equal(fires[-1], "A, C, B", "the watcher sees the NEW order, so the pick list shows it")
+	fires.clear()
+	container.move_child(moved, original)
+	harness.check_equal(fires.size(), 1, "the undo half reports too — Ctrl+Z is not invisible to the dock")
+	harness.check_equal(fires[-1], "A, B, C", "and it lands back on the original order")
+
+	fires.clear()
+	container.remove_child(moved)
+	harness.check_equal(fires.size(), 1, "a layer leaving the container reports too, so no dead entry stays listed")
+
+	root.free()
+
+
+# The pick list's names, which is the map's draw order read back out.
+func _layer_names(map: Node) -> Array[String]:
+	var names: Array[String] = []
+	for entry in TileBrush.paintable_layers(map):
+		names.append(entry["name"])
+	return names
+
+
+func _expected_order() -> Array[String]:
+	var names: Array[String] = []
+	for layer_name in Scaffold.GROUND_LAYERS:
+		names.append(layer_name)
+	names.append("Walls")
+	names.append("Trees")
+	return names
+
 
 
 # ---------------------------------------------------------------------------
@@ -310,6 +562,15 @@ func _test_walls_guard(harness) -> void:
 	walls.tile_set = _tileset_with_tiles(32, 1)
 	harness.check(TileBrush.walls_guard_message(map, "walls", walls) != "",
 			"a walls TileSet whose cell size differs from tile_size is refused")
+	# The guard is about the LAYER navigation.gd grids, not about a cached word:
+	# a pick list that has not caught up with the tree yet (or a caller that could
+	# not resolve the kind) must still not let an unguarded stroke into walls.
+	harness.check(TileBrush.walls_guard_message(map, "ground", walls) != "",
+			"a stale 'ground' kind still cannot smuggle a stroke past the walls guard")
+	harness.check(TileBrush.walls_guard_message(map, "", walls) != "",
+			"and neither can an unresolved kind")
+	harness.check_equal(TileBrush.walls_guard_message(map, "ground", map.get_node("tiles/ground/Ground")), "",
+			"while the real ground layers stay unguarded against a broken walls TileSet")
 	walls.tile_set = walls_tile_set
 
 	map.free()

@@ -33,7 +33,34 @@ STEP_TIMEOUT="${STEP_TIMEOUT:-180}"
 # building instance do NOT survive pack()), and test_map_editor_tools.gd checks
 # a New map's colors plus the install-time re-derivation from each building's
 # saved `team`.
-EXPECTED_UNIT_TESTS="${EXPECTED_UNIT_TESTS:-827}"
+# Bumped 827 -> 957 for the ground-layer rework: a new map now scaffolds ONE
+# TileMapLayer per ground texture (Ground, Grass, Grass Dark, Mud, Brick Old,
+# Brick, Brick Square, Water — the shipping maps' own tiles/ground) and both
+# editors pick which one a click paints, in the map's own draw order, with Move
+# layer up/down reordering a ground layer. test_tile_brush_logic.gd covers layer
+# DISCOVERY (paintable_layers / layer_for_path / layer_index) and the reorder
+# maths (layer_move_target / move_layer: both ends, the walls/trees refusals, the
+# undo-index recipe, a stray non-TileMapLayer in tiles/ground); test_map_editor.gd
+# checks the scaffold's layer set against one_lane_map.tscn and the validator's
+# new tiles/ground shape rules; test_map_store.gd pins that a reorder survives
+# the save/load roundtrip; test_map_editor_tools.gd drives the runtime editor's
+# layer dropdown and Move buttons (gating, one undo action per move, the dropdown
+# following the tree, a refused move, a stroke committed before a move).
+# 957 -> 991 on top of that, for what the review pass turned up:
+#   +10  the engine hook the GODOT dock follows the tree with. The dock is
+#        editor-only and never instantiated headless, so the hook it relies on is
+#        what gets pinned: Node.child_order_changed is a SIGNAL (no
+#        tree_order_changed exists), it fires on move_child in both directions and
+#        on remove_child, the new child order is already visible inside the
+#        handler, and Node.get_index_in_parent() really is absent.
+#   +12  move_refusal_note: why a greyed Move button is greyed, said out loud
+#        (ends of the ground run, the two contract layers, an unknown path, a map
+#        with one ground layer) — kind decides, never the layer's name.
+#   +7   the same notes driven through the real runtime editor's dropdown, and
+#        that a note is reported once per state, not once per click.
+#   +3   the walls guard is about the walls LAYER: a stale or unresolved pick kind
+#        cannot let a stroke into it, while the ground layers stay unguarded.
+EXPECTED_UNIT_TESTS="${EXPECTED_UNIT_TESTS:-991}"
 
 # Godot binary: argument > GODOT env var > "godot" on PATH.
 GODOT="${1:-${GODOT:-godot}}"
