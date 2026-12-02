@@ -50,6 +50,7 @@ acceptance: [...]          # observable, testable outcomes
 | M4 | M | done 2026-11-23 (runtime map editor verified windowed by the user; suit green; two follow-up gaps found) |
 | M5 | M | implemented 2026-11-23 (Mirror paint toggle + Move things drag mode; regression-tested headlessly; awaiting user windowed verification) |
 | M6 | M | implemented 2026-11-26 (mode panel 1-4 + right-click move; regression-tested headlessly); three owner windowed defects fixed 2026-11-29 on `fix/m6-buildings-mode-click` (mode-button group switch D16, footprint picking D17, new-map team colors D18; pin 781 -> 827); awaiting user windowed re-verification |
+| M7 | M | implemented 2026-12-01 on `feature/editor-ground-layers` (scaffold now makes one ground layer per texture like the shipping maps; both editors pick the layer from the map's own list and reorder a ground layer with Move up/down, one undo step, order saved; D19; pin 827 -> 991 — a review pass then fixed six real defects, the largest being the Godot dock's pick list going stale on an editor-side Ctrl+Z or a hand Scene-tree reorder, now following `tiles/ground`'s `child_order_changed` signal); awaiting user windowed verification (`plans/M7.md` checklist, 9 items) |
 
 Already landed (do not redo): Track A documentation truth pass; Track B
 arrival-dispatch fix + ReturnLumber; state-key lint + contract lint +
