@@ -454,6 +454,13 @@ from `team`).
 
 ## D19 — Ground tiles are one TileMapLayer per texture, and their order is the author's
 
+> **Amended by D20.** The part of this entry that rejects "one TileSet per layer"
+> argues that doing so "would stop grass↔mud↔brick transitions blending". Measured
+> on 4.7.2, that is not true of the shipping ground TileSet: all 1484 of its
+> `terrains_peering_bit` entries point at their own terrain, so no cross-texture
+> blending was ever configured. D19's layer set, names and order stand; D20 adds the
+> one-tile-set-per-layer palette gate on top of them.
+
 **Decision:** a new map scaffolds **eight** ground layers — `Ground`, `Grass`,
 `Grass Dark`, `Mud`, `Brick Old`, `Brick`, `Brick Square`, `Water` — all pointing
 at the shipping maps' **one** ground TileSet, with `Water` translucent
@@ -562,3 +569,112 @@ layer someone named `Walls` is still movable.
 
 Manual residue: the dock's reorder and the editor's feel under a live cursor
 (`plans/M7.md`).
+
+## D20 — A layer paints one tile set: the one it is named after
+
+**Decision:** a ground layer paints with exactly ONE tile set — the one its name
+answers to — in both editors. "Tile set" here means one `TileSetAtlasSource` (one
+texture and its tiles): the eight ground layers keep sharing the shipping maps'
+single ground `TileSet` resource, and the rule is a gate on the pickers plus a
+guard on the paint path, not a restructure of the maps. `list_layer_tiles(map_root,
+layer, kind)` returns that one source's tiles for a ground layer and the whole
+TileSet for the two contract layers; `tile_refusal_note()` refuses a foreign source
+before a stroke opens; `palette_refusal_note()` explains a picker that is empty
+because nothing in the TileSet is named after the layer. The mapping is DERIVED
+from the layer name (`named_tile_source_id`: the source's `resource_name`, then the
+same words in the other order, then the atlas texture's file name), so there is
+nowhere else for it to be kept in sync. Cells painted before the rule are left
+alone — `three_lane_map`'s 180 `Brick`-source tiles sitting on its `Brick Square`
+layer (15 in `one_lane_map`, none in `campaign_map`) keep drawing, the validator
+says nothing about them, and no new stroke can put one there.
+
+**Alternatives:** (1) *Split the ground TileSet into one TileSet resource per
+texture* — the literal "one tile set per layer", and the option D19 rejected.
+Rejected again: the ground TileSet is `resource_local_to_scene`, so each shipping
+map carries its own embedded copy, and the split would rewrite all three maps, the
+validator's `tile_set` shape check, and the save roundtrip, to store a mapping the
+layer name already states. (2) *Filter by TERRAIN instead of by source* — the
+TileSet's seven terrain names are exactly seven of the eight layer names, so it
+looks ready-made. Rejected: the `Ground` layer's four tiles carry **no** terrain at
+all, so a terrain filter would leave the map's base layer unpaintable, and it would
+read an autotiling concept as an authoring rule. (3) *Let the author pick which set
+a layer uses, one at a time.* Rejected for now: the layer name already is that
+switch — rename the layer and the palette follows the name — while a stored
+per-layer binding is a second source of truth that disagrees with the tree the
+moment the author edits the node in the Scene tree.
+
+**Why:** the maps were already this way, and the one reason D19 gave for refusing
+the restriction does not hold in this asset. Probed on 4.7.2 against the shipping
+ground TileSet: its eight sources hold 1484 `terrains_peering_bit` entries, and the
+terrain ids those bits point at are 0, 1, 2, 3, 4, 5, 6 with counts 188 / 188 / 188
+/ 252 / 228 / 220 / 220 — each id appears only inside its OWN source's bits, so
+there is not one cross-terrain peering bit anywhere in the ground TileSet, and no
+grass-into-mud blending was ever configured to lose. (D19's 1516 counts the whole
+scene including the walls TileSet's 32.) And the maps already paint this way almost
+everywhere: in all three shipping maps `Ground`→0, `Grass`→1, `Grass Dark`→2
+(`Dark Grass`), `Brick Old`→4, `Brick`→3, `Mud`→6 and `Water`→7 each use a single
+source, with ONE exception — `Brick Square` also carries 180 `Brick`-source cells in
+`three_lane_map` (15 in `one_lane_map`, none in `campaign_map`) beside its own 7099 /
+2931. D19's warning that splitting the atlases "would stop grass↔mud↔brick transitions
+blending" described a capability the asset does not have. So this is a gate on
+existing practice: a layer's picker shows its own texture's tiles — 4 for `Ground`, 47
+for `Grass`, 51 for `Mud` — instead of the shared TileSet's 355, "which layer do I
+paint mud on" stops being a free choice the author can get wrong, and autotiling loses
+nothing.
+
+**Consequences:** `list_layer_tiles` gained `map_root` and `kind` (both editors and
+`test_map_store.gd` pass them), and `named_tile_source_id` / `names_match` /
+`keeps_whole_tile_set` / `layer_palette` / `source_label` / `tile_set_names` /
+`tile_refusal_note` / `palette_refusal_note` are new. The mapping runs in three tiers
+and the order is pinned BOTH ways: `Ground` and `Grass` are the SAME texture
+(grass.png), so a source's own name must win before its texture or the base layer would
+be handed the autotiling grass set; and an EXACT name wins over the same words reordered
+even when the reordered source is listed first, so a hand-built TileSet carrying both
+`Grass Dark` and `Dark Grass` cannot make the answer depend on listing order.
+`keeps_whole_tile_set` reads **the tree** first — the identity of the two contract
+nodes, then whether the layer's parent is `tiles/ground` — and only falls back to the
+pick list's `kind` when the tree cannot answer (no `map_root`, or a layer that is
+neither of the two contract nodes nor a `tiles/ground` child), which is the same
+monotone-safety the M7 review pass demanded of the walls guard: a ground layer someone
+NAMED `Walls` stays restricted, and a stale `walls` kind cannot open a ground layer's
+palette. The two contract layers are exempt because Walls' two sources ARE the teams
+(0 = blue, else red) — narrowing it would make the enemy's walls unpaintable — and Walls
+and Trees already use exactly one TileSet each, the one they are named after. A paint
+that arrives with a foreign source is refused BEFORE the stroke or the `UndoRedo` action
+opens, so a refused stroke is never half an undo step — and the note names only what it
+can honestly identify: the layer's own set comes from the layer's own TileSet, so it
+gets a name, while the refused tile is reported by source ID, because source ids collide
+between TileSets (ground 0-7, walls 0-1, trees 0) and labelling it from the target
+layer's TileSet would blame a set the tile never came from. A layer whose picker is
+empty cannot be painted "with nothing" either: `set_cell(coords, -1, …)` is an ERASE
+(pinned in `test_tile_brush_logic.gd`), and an empty `OptionButton` still reports item 0
+selected, so both editors bail out loud before the stroke instead of deleting ground
+under a "Paint tiles" label — the Godot dock lacked that bail until the review pass
+caught it, and it now closes a stroke when the layer dropdown changes mid-drag, as the
+runtime editor has since M7. Both editors say which set the layer answers to on entering
+tile mode; a layer named after nothing (`Sand`) reads "no tiles", says why once per
+state, names the sets it could be renamed to, and refuses a paint out loud, while a
+layer with no TileSet at all is told THAT instead — renaming it could not help. Those
+notes are deduplicated per state, and the memory is dropped when the editor moves to
+another map or another edited scene, so the next map's identically named layer is
+explained rather than silently swallowed. The mapping is also what the save roundtrip is
+tested against, and one caveat is worth stating: `map/tool/mirror_tiles.gd` is a @tool
+mirror script attached to NO shipping map, and it copies a cell's own source to its
+twin without consulting this rule — if anyone ever attaches it, it would propagate
+pre-rule foreign cells the same way it propagates legal ones.
+Pinned by `tests/unit/test_tile_brush_logic.gd` (rewritten
+`_test_list_layer_tiles`, new `_test_named_tile_source` read off the real shipping
+TileSet, new `_test_palette_guards`), `tests/unit/test_map_editor_tools.gd`
+(`_test_layer_tile_sets`: the whole rule driven through the runtime editor,
+including a foreign tile reaching the paint path via the documented
+`OptionButton.select()`-does-not-emit quirk) and `tests/unit/test_map_store.gd`
+(the palettes survive the save roundtrip — eight reloaded layers answering to eight
+different tile sets — because the mapping reads the SAVED TileSet's `resource_name` and
+texture path). `test_tile_brush_logic.gd` also pins the Godot fact the empty-picker bail
+rests on: `set_cell(coords, -1, …)` erases. Pin 991 -> 1152. No shipping map files
+changed, no golden re-record (the editor is not in the golden path).
+
+Manual residue: what the narrower pickers feel like under a live cursor in both editors
+— whether one texture's worth of tiles (4 for `Ground`, 47 for `Grass`, 51 for `Mud`) is
+easier to read than the shared TileSet's 355 — and whether the dock's canvas clicks feel
+right now that an empty picker refuses out loud (`plans/M8.md`).

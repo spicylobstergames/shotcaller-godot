@@ -29,7 +29,14 @@ Tile-map battlefields and everything that populates them.
   markers, each building animated in its team color), **Validate open map** (checks the runtime contract that
   `map_manager.gd`/`spawns.gd` read by path, including building `subtype`
   matching a lane), **Paint tiles** (canvas mode: the layer to paint is chosen
-  from a dropdown that lists the map's own layers in its draw order, and Move
+  from a dropdown that lists the map's own layers in its draw order; each ground
+  layer's tile picker holds only the ONE tile set — one `TileSetAtlasSource`, one
+  texture — that layer is **named after** (`Mud` paints mud tiles, `Brick Square`
+  brick-square tiles, `Grass Dark` the source the TileSet calls `Dark Grass`),
+  while `Walls` and `Trees` keep their whole TileSet because Walls' sources ARE the
+  two teams — `DECISIONS.md` D20; a layer named after nothing in its TileSet reads
+  "no tiles" and says what to rename it to, while a layer with no TileSet at all says
+  that instead, and in both cases a click refuses out loud rather than erasing), and Move
   up / Move down reorder a ground layer, one Ctrl+Z step each), and **Draw lanes**
   (canvas mode: left-click adds
   tile-snapped points to the selected lane, Escape exits, "New lane" adds a
@@ -58,7 +65,9 @@ Tile-map battlefields and everything that populates them.
   left panel shows **only the active mode's controls** (Lanes: lane dropdown +
   New lane; Buildings: building + team dropdowns; Map: map dropdown,
   Open/Refresh/New, name entry, Save/Delete/Validate/Play, Exit; Tiles: Mirror
-  paint, layer dropdown with Move layer up/down, block, tile pickers) and never
+  paint, layer dropdown with Move layer up/down, block, tile pickers — and the
+  picker offers only the selected layer's own tile set, the one its name answers
+  to, so entering Tiles mode logs which set that is) and never
   scrolls — Undo/Redo and the log
   are always visible, and the log is the **only** scrolling region (so the mouse
   wheel over it scrolls the log, over the map it zooms).
