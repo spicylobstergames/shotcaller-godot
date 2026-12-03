@@ -26,7 +26,13 @@ extends RefCounted
 #     brush refuses instead of painting a broken map;
 #   - a walls cell's SOURCE ID picks its team (0 = blue, else red) — that is
 #     why the dock's tile picker lists (source, atlas) pairs, not just atlas
-#     coords.
+#     coords;
+#   - a layer paints with ONE tile set: the one it is named after (see the
+#     "Which tile set a layer may paint with" section). The shipping maps'
+#     ground TileSet holds one atlas source per ground texture and each ground
+#     layer already paints only its own, so this is a gate on top of what the
+#     maps already are, not a restructure of them. The two contract layers keep
+#     their whole TileSet because Walls needs both of its team sources.
 #
 # Brush strokes paint one base_map TILE (tile_size px, default 64) worth of
 # layer cells per click: ground runs 8px cells (8x8 cells per click), trees
@@ -355,20 +361,289 @@ static func walls_guard_message(map_root: Node, kind: String, layer: TileMapLaye
 	return ""
 
 
-# Every paintable (source_id, atlas_coords) of the layer's TileSet — the
-# dock's tile picker. Walls sources ARE teams (0 = blue, else red), so the
-# picker must offer sources, not just atlas coords.
-static func list_layer_tiles(layer: TileMapLayer) -> Array[Dictionary]:
+# =============================================================================
+# Which tile SET a layer may paint with
+# =============================================================================
+# A layer paints with exactly one tile set: the one it is named after.
+#
+# "Tile set" here means one TileSetAtlasSource — one texture and its tiles. The
+# shipping ground TileSet ("Ground", 8x8) holds EIGHT of them across seven
+# textures: 'Ground' (4 plain tiles from grass.png) and 'Grass' (the 47-tile
+# autotiling set from the SAME grass.png — one texture, two tile sets, fill and
+# autotiling), then 'Dark Grass', 'Brick', and four the maps never named
+# (brick_old / brick_square / mud / water). Every one of its 1484 terrain peering
+# bits points only at its OWN terrain (probed on 4.7.2: terrain ids 0..6 appear
+# 188/188/188/252/228/220/220 times, each only inside its own source's bits).
+# Nothing in that TileSet blends grass into mud, so keeping a layer to its own
+# source costs no autotiling quality.
+#
+# The maps already paint nearly that way: in all three shipping maps every ground
+# layer uses a single source — Ground->0, Grass->1, Grass Dark->2 ('Dark Grass'),
+# Brick Old->4, Brick->3, Brick Square->5, Mud->6, Water->7 — with ONE exception,
+# `Brick Square`, which also carries 180 `Brick`-source cells in three_lane_map
+# (15 in one_lane_map, none in campaign_map). Those cells stay put (DECISIONS.md
+# D20); what changes is that nothing new can be painted that way.
+#
+# The two CONTRACT layers are the exception to the rule, and it is a gameplay one:
+# the Walls TileSet's sources ARE teams (0 = blue, else red), so narrowing 'Walls'
+# to one source would make it impossible to paint the enemy's walls. Walls and
+# Trees therefore keep their whole TileSet — each already uses exactly one TileSet,
+# the one it is named after.
+#
+# The mapping is derived from the LAYER NAME, never stored on the layer, so
+# nothing has to be kept in sync: the name is what the dropdown shows, what the
+# scaffold creates and what the author types.
+# =============================================================================
+
+# The atlas source a layer is named after, or -1 when its TileSet has nothing by
+# that name. THREE tiers, tried in this order; within a tier the TileSet's own
+# source order decides, so the answer is stable:
+#   1. a source named EXACTLY after the layer ('Grass' names the 'Grass' layer);
+#   2. a source named with the SAME WORDS in another order, so the 'Grass Dark'
+#      layer finds the source the shipping TileSet calls 'Dark Grass';
+#   3. the source's TEXTURE file name, so the four sources the shipping maps never
+#      named (brick_old / brick_square / mud / water) answer to 'Brick Old',
+#      'Brick Square', 'Mud' and 'Water'.
+# Tier 1 before tier 3 is what the shipping TileSet needs: 'Ground' and 'Grass' are
+# the same grass.png, so a name must win before a texture or the base layer would
+# land on the autotiling set. Tier 1 before tier 2 is what a hand-built TileSet
+# needs: if it carries both 'Grass Dark' and 'Dark Grass', the exact name wins.
+static func named_tile_source_id(tile_set: TileSet, layer_name: String) -> int:
+	if tile_set == null or layer_name.strip_edges() == "":
+		return -1
+	var want := _normalize_name(layer_name)
+	var want_words := _name_words(want)
+	if want == "":
+		return -1
+	for tier in [1, 2, 3]:
+		for i in tile_set.get_source_count():
+			var source_id: int = tile_set.get_source_id(i)
+			var source = tile_set.get_source(source_id)
+			if not (source is TileSetAtlasSource):
+				continue
+			var candidate := ""
+			if tier == 3:
+				if source.texture == null:
+					continue
+				candidate = _normalize_name(
+						source.texture.resource_path.get_file().get_basename())
+			else:
+				candidate = _normalize_name(String(source.resource_name))
+			if candidate == "":
+				continue
+			if tier == 1:
+				if candidate == want:
+					return source_id
+			elif tier == 2:
+				if _name_words(candidate) == want_words:
+					return source_id
+			elif candidate == want or _name_words(candidate) == want_words:
+				return source_id
+	return -1
+
+
+# Does a tile set's name answer to a layer's name? Case-insensitive, '_' reads as
+# a space, and the word ORDER may differ — the shipping TileSet names its
+# dark-grass source 'Dark Grass' while all three shipping maps and the scaffold
+# call the layer 'Grass Dark'. Public because the tests assert the mapping through
+# names, not through source ids, which are an ordering detail. (The MAPPING is
+# stricter than this predicate: named_tile_source_id tries exact names before
+# reordered ones before textures.)
+static func names_match(layer_name: String, tile_set_name: String) -> bool:
+	var want := _normalize_name(layer_name)
+	var offered := _normalize_name(tile_set_name)
+	if want == "" or offered == "":
+		return false
+	return want == offered or _name_words(want) == _name_words(offered)
+
+
+# Whether this layer paints its whole TileSet instead of one source. THE TREE
+# DECIDES when a tree is available: being tiles/walls/Walls or tiles/trees/Trees
+# is a fact about the node, while `kind` is a pick-list snapshot that can go stale
+# (the M7 review pass found exactly that on the dock). A ground layer someone
+# NAMED "Walls" is not one of the two, so it stays restricted to its own source
+# whatever its snapshot kind claims. The snapshot decides only when the tree says
+# nothing — no map_root, or a layer that is neither one of the two contract nodes
+# nor a child of tiles/ground (which is where the editors' pick list takes its
+# layers from): a stray layer sitting in tiles/walls is not a ground layer, and its
+# pick entry says "walls", so it keeps the walls TileSet whole. Trusting the
+# snapshot in that leftover case errs toward keeping Walls' two team sources
+# paintable, never toward clipping a map.
+static func keeps_whole_tile_set(map_root: Node, layer: TileMapLayer, kind: String) -> bool:
+	if layer == null:
+		return false
+	if map_root != null:
+		for contract_path in CONTRACT_LAYERS:
+			if layer == map_root.get_node_or_null(CONTRACT_LAYERS[contract_path]):
+				return true
+		var ground: Node = map_root.get_node_or_null(GROUND_CONTAINER)
+		if ground != null and layer.get_parent() == ground:
+			return false
+	return kind == "walls" or kind == "trees"
+
+
+# The tile set a layer paints with: {source_id, name, tiles, offered} for a
+# restricted layer, {} when the layer keeps its whole TileSet (nothing to
+# report), and {"source_id": -1, ...} when it is restricted but its TileSet has
+# nothing it is named after.
+static func layer_palette(map_root: Node, layer: TileMapLayer, kind: String) -> Dictionary:
+	if layer == null or layer.tile_set == null:
+		return {"source_id": -1, "name": "", "tiles": 0, "offered": PackedStringArray()}
+	if keeps_whole_tile_set(map_root, layer, kind):
+		return {}
+	var source_id := named_tile_source_id(layer.tile_set, layer.name)
+	var offered := tile_set_names(layer.tile_set)
+	if source_id < 0:
+		return {"source_id": -1, "name": "", "tiles": 0, "offered": offered}
+	return {"source_id": source_id, "name": source_label(layer.tile_set, source_id),
+			"tiles": _source_tile_count(layer.tile_set, source_id), "offered": offered}
+
+
+# Every tile set the TileSet offers, by name — the list a layer with no match is
+# told to choose from. Unnamed sources report their texture's file name, because
+# that is what the author sees in the FileSystem dock and what tier 3 matches on.
+static func tile_set_names(tile_set: TileSet) -> PackedStringArray:
+	var names := PackedStringArray()
+	if tile_set == null:
+		return names
+	for i in tile_set.get_source_count():
+		var source_id: int = tile_set.get_source_id(i)
+		var label := source_label(tile_set, source_id)
+		if label != "" and not names.has(label):
+			names.append(label)
+	return names
+
+
+# What a source is called: its resource_name when it has one, else its texture's
+# file basename, else "" (a source with neither has no honest name to report).
+static func source_label(tile_set: TileSet, source_id: int) -> String:
+	if tile_set == null or not tile_set.has_source(source_id):
+		return ""
+	var source = tile_set.get_source(source_id)
+	if not (source is TileSetAtlasSource):
+		return ""
+	var named := String(source.resource_name).strip_edges()
+	if named != "":
+		return named
+	if source.texture != null:
+		return source.texture.resource_path.get_file().get_basename()
+	return ""
+
+
+# Every paintable (source_id, atlas_coords) for the layer's tile picker — which
+# is now ONE tile set's tiles for a ground layer, and the whole TileSet's for the
+# contract layers. Walls sources ARE teams (0 = blue, else red), so the picker
+# must still carry the source id, not just atlas coords.
+static func list_layer_tiles(map_root: Node, layer: TileMapLayer, kind: String) -> Array[Dictionary]:
 	var tiles: Array[Dictionary] = []
 	if layer == null or layer.tile_set == null:
 		return tiles
+	var whole := keeps_whole_tile_set(map_root, layer, kind)
+	var own := -1
+	if not whole:
+		own = named_tile_source_id(layer.tile_set, layer.name)
 	for i in layer.tile_set.get_source_count():
 		var source_id: int = layer.tile_set.get_source_id(i)
+		if not whole and source_id != own:
+			continue
 		var source = layer.tile_set.get_source(source_id)
 		if source is TileSetAtlasSource:
 			for t in source.get_tiles_count():
 				tiles.append({"source_id": source_id, "atlas_coords": source.get_tile_id(t)})
 	return tiles
+
+
+# Why this tile cannot be painted on this layer, "" when it can. Called by both
+# editors' paint paths BEFORE a stroke opens, so a refused stroke is never even
+# started (the same shape as walls_guard_message). Erase passes -1 and is never
+# refused: erasing does not pick a tile set.
+static func tile_refusal_note(map_root: Node, layer: TileMapLayer, kind: String,
+		source_id: int) -> String:
+	if layer == null or layer.tile_set == null or source_id < 0:
+		return ""
+	if keeps_whole_tile_set(map_root, layer, kind):
+		return ""
+	var own := named_tile_source_id(layer.tile_set, layer.name)
+	if own == source_id:
+		return ""
+	# Name only what is honestly known. The set the layer IS allowed is read off the
+	# layer's own TileSet, so it gets a name — 'Grass Dark' answers to the source
+	# that TileSet calls 'Dark Grass'. The number the click carried is only a number:
+	# source ids collide between TileSets (the ground set runs 0-7, walls 0-1, trees
+	# 0), so a stale pick list hands over an id whose name this layer's TileSet has
+	# no way to report correctly, and labelling it from the layer's own set would
+	# blame a tile set the tile never came from.
+	var own_label := source_label(layer.tile_set, own)
+	if own < 0:
+		return ("REFUSED: layer '%s' has no tile set it is named after, so it paints nothing; "
+				+ "its TileSet offers %s.") % [layer.name, _quoted_join(tile_set_names(layer.tile_set))]
+	var own_phrase = ("'%s' (source %d)" % [own_label, own]) if own_label != "" \
+			else ("source %d" % own)
+	return ("REFUSED: layer '%s' paints only the tile set it is named after — %s — "
+			+ "and the tile the picker is holding is source %d of the tile set it last listed.") % [
+			layer.name, own_phrase, source_id]
+
+
+# Say out loud when a selected layer's tile picker is EMPTY because nothing in
+# its TileSet is named after it. "no tiles" in a dropdown is otherwise a silent
+# control (the same reasoning that made move_refusal_note explain a greyed
+# Move button). "" when the layer has a palette or keeps its whole TileSet.
+static func palette_refusal_note(map_root: Node, layer: TileMapLayer, kind: String) -> String:
+	if layer == null:
+		return ""
+	if layer.tile_set == null:
+		# A different "no tiles", and the difference matters: there is no TileSet to
+		# name anything after, so renaming the layer cannot help — its TileSet
+		# property has to be set, or the layer removed. (Painting it is harmless
+		# either way: a layer with no TileSet has no cell size, and both editors bail
+		# on that before any stroke.)
+		return ("Layer '%s' has no TileSet at all, so it has no tiles to paint with; "
+				+ "give it a TileSet or remove the layer.") % layer.name
+	var info := layer_palette(map_root, layer, kind)
+	if info.is_empty() or int(info["source_id"]) >= 0:
+		return ""
+	return ("Layer '%s' has no tile set it is named after, so it has no tiles to paint with; "
+			+ "rename it to one of: %s.") % [layer.name, _quoted_join(info["offered"])]
+
+
+static func _normalize_name(value: String) -> String:
+	return " ".join(_name_parts(value))
+
+
+# A name as an author would have to type it: lowercase, '_' as a space, no runs
+# of spaces, word order KEPT — that is what the exact tier compares.
+static func _name_parts(value: String) -> PackedStringArray:
+	var words := PackedStringArray(value.replace("_", " ").strip_edges().to_lower().split(" "))
+	var kept := PackedStringArray()
+	for word in words:
+		if word != "":
+			kept.append(word)
+	return kept
+
+
+# The same name as a SET of words, for the tier that must not care about order:
+# the shipping TileSet calls its dark-grass source 'Dark Grass' while all three
+# shipping maps and the scaffold call the layer 'Grass Dark'.
+static func _name_words(value: String) -> PackedStringArray:
+	var words := _name_parts(value)
+	words.sort()
+	return words
+
+
+static func _quoted_join(values) -> String:
+	var parts := PackedStringArray()
+	for value in values:
+		parts.append("'%s'" % String(value))
+	return ", ".join(parts)
+
+
+static func _source_tile_count(tile_set: TileSet, source_id: int) -> int:
+	if tile_set == null or not tile_set.has_source(source_id):
+		return 0
+	var source = tile_set.get_source(source_id)
+	if not (source is TileSetAtlasSource):
+		return 0
+	return source.get_tiles_count()
 
 
 # A cell's full paint state, for stroke undo (restore_cell_state).

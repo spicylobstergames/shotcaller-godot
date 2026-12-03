@@ -373,6 +373,7 @@ func _set_mode(new_mode: String) -> void:
 		ui.set_mode_active(mode, true)
 	if mode == "tile":
 		ui.refresh_tile_picker()
+		_log_tile_palette()
 	# The overlay only mirrors the lane tool; entering lane mode makes it follow
 	# the dropdown at once, leaving it hides it again.
 	_sync_overlay(ui.selected_lane_name())
@@ -394,6 +395,32 @@ func _refresh_after_change() -> void:
 	ui.refresh_lanes()
 	ui.refresh_tile_picker()
 	_sync_overlay(ui.selected_lane_name())
+
+
+# Say what Tiles mode is about to paint with. A layer paints the ONE tile set it is
+# named after, so entering the mode is the moment an author needs to know which set
+# the selected layer answers to — the picker is now one texture's tiles, not the
+# whole TileSet's. The two contract layers are the exception and say why: gameplay
+# reads them by name, and Walls needs BOTH of its team sources to paint both teams.
+# An empty palette is left to editor_ui's own note, which names the tile sets to
+# rename the layer to.
+func _log_tile_palette() -> void:
+	if map_root == null:
+		return
+	var path := ui.selected_layer_path()
+	var layer := TileBrush.layer_for_path(map_root, path)
+	if layer == null:
+		return  # the picker already reads "no layers"
+	var palette: Dictionary = TileBrush.layer_palette(map_root, layer, ui.selected_layer_kind())
+	if palette.is_empty():
+		ui.log_line(("Tiles mode: '%s' paints its whole TileSet (%s) — gameplay reads this layer by "
+				+ "name, so every tile set in it stays paintable.") % [path,
+						", ".join(TileBrush.tile_set_names(layer.tile_set))])
+		return
+	if int(palette["source_id"]) < 0:
+		return
+	ui.log_line(("Tiles mode: '%s' paints only the tile set it is named after — '%s' (%d tiles).") % [
+			path, String(palette["name"]), int(palette["tiles"])])
 
 
 func _sync_overlay(lane_name: String) -> void:
@@ -899,7 +926,7 @@ func _paint_at(viewport_pos: Vector2, erase: bool) -> void:
 	# misconfigured picker never leaves an empty undo action hanging.
 	var tile: Dictionary = {} if erase else ui.selected_tile()
 	if not erase and tile.is_empty():
-		ui.log_line("No tile selected.")
+		ui.log_line("No tile selected — the picker has nothing for the '%s' layer." % path)
 		return
 
 	if _stroke.is_empty():
@@ -909,6 +936,16 @@ func _paint_at(viewport_pos: Vector2, erase: bool) -> void:
 		var guard := TileBrush.walls_guard_message(map_root, ui.selected_layer_kind(), layer)
 		if guard != "":
 			ui.log_line(guard)
+			return
+		# A layer paints the ONE tile set it is named after. The picker lists only
+		# that set's tiles, so this is the guard for a tile that arrives anyway —
+		# a pick list that has not caught up with the tree, or a stroke built by a
+		# caller that picked a tile itself. Same shape as the walls guard: refuse
+		# BEFORE the stroke opens, so a refused stroke never becomes an undo step.
+		var palette_guard := TileBrush.tile_refusal_note(map_root, layer,
+				ui.selected_layer_kind(), int(tile.get("source_id", -1)))
+		if palette_guard != "":
+			ui.log_line(palette_guard)
 			return
 		# The UndoRedo action is NOT opened here: it is created at commit. The
 		# runtime UndoRedo has no cancel_action() (editor-only API), so a stroke

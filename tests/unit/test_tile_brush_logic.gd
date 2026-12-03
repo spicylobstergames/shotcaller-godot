@@ -33,6 +33,8 @@ func run(harness) -> void:
 	_test_tile_icon(harness)
 	_test_walls_guard(harness)
 	_test_list_layer_tiles(harness)
+	_test_named_tile_source(harness)
+	_test_palette_guards(harness)
 	_test_paint_erase_restore(harness)
 
 
@@ -577,38 +579,293 @@ func _test_walls_guard(harness) -> void:
 
 
 # ---------------------------------------------------------------------------
-# Tile listing: (source, atlas) pairs for the dock picker
+# Tile listing: (source, atlas) pairs for the picker — ONE tile set per layer
 # ---------------------------------------------------------------------------
 
 func _test_list_layer_tiles(harness) -> void:
-	var layer := _layer_with_tileset(64)  # source 0 with one tile at (0,0)
-	var tiles := TileBrush.list_layer_tiles(layer)
-	harness.check_equal(tiles.size(), 1,
-			"a one-tile TileSet lists one (source, atlas) pair")
-	harness.check_equal(tiles[0], {"source_id": 0, "atlas_coords": Vector2i(0, 0)},
-			"the listed pair carries the source id and atlas coords")
+	var map: Node = Scaffold.new().build_map()
+	var walls := TileBrush.layer_for_path(map, TileBrush.CONTRACT_LAYERS["walls"])
+	var trees := TileBrush.layer_for_path(map, TileBrush.CONTRACT_LAYERS["trees"])
+	# The walls TileSet's sources ARE teams (0 = blue, else red). Walls is a
+	# contract layer, so it keeps EVERY source in its TileSet: narrowing it to one
+	# would make an author unable to paint the enemy's walls at all.
+	var wall_tiles := TileBrush.list_layer_tiles(map, walls, "walls")
+	var wall_sources: Array[int] = []
+	for tile in wall_tiles:
+		var source_id: int = int(tile["source_id"])
+		if not wall_sources.has(source_id):
+			wall_sources.append(source_id)
+	harness.check(wall_sources.has(0) and wall_sources.has(1),
+			"the walls picker lists BOTH team sources — 0 = blue, the other = red")
+	harness.check_equal(wall_sources.size(), walls.tile_set.get_source_count(),
+			"a contract layer lists tiles from every source in its TileSet")
+	harness.check(not wall_tiles.is_empty(), "and a contract layer's TileSet really has tiles")
+	# Trees is a contract layer too, and the tree is what says so: its TileSet has
+	# one source, so "whole" and "the set it is named after" would look identical
+	# here. What IS observable is that the tree outranks a stale pick entry — a
+	# trees layer whose snapshot kind went wrong must not be clipped either.
+	harness.check(TileBrush.keeps_whole_tile_set(map, trees, "ground"),
+			"the trees contract layer stays whole even when its pick entry's kind went stale")
 
-	# A second source with its own tile extends the list — walls sources ARE
-	# teams (0 = blue, else red), so the picker must offer sources.
-	var second := TileSetAtlasSource.new()
-	var texture := PlaceholderTexture2D.new()
-	texture.size = Vector2i(64, 64)
-	second.texture = texture
-	second.create_tile(Vector2i(0, 0))
-	second.create_tile(Vector2i(1, 0))
-	layer.tile_set.add_source(second, 1)
-	tiles = TileBrush.list_layer_tiles(layer)
-	harness.check_equal(tiles.size(), 3,
-			"tiles from every source are listed")
-	harness.check(tiles.any(func(t): return t.source_id == 1 and t.atlas_coords == Vector2i(1, 0)),
-			"the second source's (1,0) tile is listed with its source id")
+	# Every ground layer lists exactly ONE tile set: the one it is named after.
+	# Asserted through names, because source ids are an ordering detail of the
+	# TileSet, not a promise the editors rely on.
+	var own_ids: Array[int] = []
+	for layer_name in Scaffold.GROUND_LAYERS:
+		var path := "%s/%s" % [TileBrush.GROUND_CONTAINER, layer_name]
+		var layer := TileBrush.layer_for_path(map, path)
+		var tiles := TileBrush.list_layer_tiles(map, layer, "ground")
+		var palette: Dictionary = TileBrush.layer_palette(map, layer, "ground")
+		var own_id := int(palette["source_id"])
+		harness.check(own_id >= 0, "'%s' answers to a tile set in the map's ground TileSet" % layer_name)
+		harness.check(TileBrush.names_match(layer_name, String(palette["name"])),
+				"'%s' is named after the tile set it paints ('%s')" % [layer_name, String(palette["name"])])
+		harness.check_equal(tiles.size(), int(palette["tiles"]),
+				"'%s' lists exactly that tile set's tiles" % layer_name)
+		var foreign := 0
+		for tile in tiles:
+			if int(tile["source_id"]) != own_id:
+				foreign += 1
+		harness.check_equal(foreign, 0, "and nothing from any other tile set")
+		if not own_ids.has(own_id):
+			own_ids.append(own_id)
+		# All eight layers share ONE TileSet, so a listing that stayed whole would
+		# still be "one tile set" in name only.
+		var whole_set := 0
+		var tile_set: TileSet = layer.tile_set
+		for i in tile_set.get_source_count():
+			var source = tile_set.get_source(tile_set.get_source_id(i))
+			if source is TileSetAtlasSource:
+				whole_set += (source as TileSetAtlasSource).get_tiles_count()
+		harness.check(tiles.size() < whole_set,
+				"'%s' lists one tile set, not the shared TileSet's %d tiles" % [layer_name, whole_set])
+	harness.check_equal(own_ids.size(), Scaffold.GROUND_LAYERS.size(),
+			"eight ground layers answer to eight different tile sets")
 
 	var bare := TileMapLayer.new()
-	harness.check_equal(TileBrush.list_layer_tiles(bare).size(), 0,
-			"a layer without a TileSet lists nothing")
+	harness.check_equal(TileBrush.list_layer_tiles(map, bare, "ground").size(), 0,
+			"a layer with no TileSet lists nothing — there is no source to offer")
+	# The snapshot kind is load-bearing ONLY where the tree cannot answer: with no
+	# map_root, 'walls' is the sole reason Walls keeps both team sources...
+	harness.check_equal(TileBrush.list_layer_tiles(null, walls, "walls").size(), wall_tiles.size(),
+			"with no tree to read, a pick entry that says 'walls' is what keeps Walls whole")
+	# ...and without it Walls narrows to the tile set named 'Walls', which its TileSet
+	# does not have (its sources are the teams). Production never hits this — both
+	# editors resolve a layer through a real map_root — but the fallback is what it
+	# is, and this is what it does.
+	harness.check_equal(TileBrush.list_layer_tiles(null, walls, "").size(), 0,
+			"drop that snapshot and the same layer narrows to nothing: the fallback trusts kind")
 
-	layer.free()
+	map.free()
 	bare.free()
+
+
+# ---------------------------------------------------------------------------
+# Which tile set a layer is named after (name → atlas source)
+# ---------------------------------------------------------------------------
+
+func _test_named_tile_source(harness) -> void:
+	# Read the mapping off the TileSet the editors actually paint with: the
+	# shipping map's ground TileSet, which map_scaffold.gd borrows verbatim. Two
+	# of its eight sources share grass.png and four were never named at all, so
+	# this pins the tiers against real data instead of a fixture I chose.
+	var map: Node = (load("res://map/maps/one_lane_map.tscn") as PackedScene).instantiate()
+	var tile_set: TileSet = (map.get_node("tiles/ground/Ground") as TileMapLayer).tile_set
+	harness.check(tile_set != null, "the shipping map's ground TileSet loads")
+
+	for layer_name in Scaffold.GROUND_LAYERS:
+		var source_id: int = TileBrush.named_tile_source_id(tile_set, layer_name)
+		harness.check(source_id >= 0, "'%s' maps to a tile set" % layer_name)
+		harness.check(TileBrush.names_match(layer_name, TileBrush.source_label(tile_set, source_id)),
+				"and it is the tile set named after the layer ('%s' -> '%s')" % [
+						layer_name, TileBrush.source_label(tile_set, source_id)])
+
+	# 'Ground' and 'Grass' are the SAME texture (grass.png). The layer named
+	# Ground must land on the source NAMED 'Ground' — a texture-tier match first
+	# would have handed it to whichever source owns grass.png first, and the base
+	# layer would have been offered the autotiling grass tiles instead.
+	harness.check(TileBrush.named_tile_source_id(tile_set, "Ground")
+			!= TileBrush.named_tile_source_id(tile_set, "Grass"),
+			"a name beats a texture: the 'Ground' layer does not land on the 'Grass' source")
+
+	# Case, '_' and word order. The shipping TileSet names its dark-grass source
+	# 'Dark Grass' while every map and the scaffold call the layer 'Grass Dark'.
+	harness.check_equal(TileBrush.named_tile_source_id(tile_set, "grass"),
+			TileBrush.named_tile_source_id(tile_set, "Grass"), "the match ignores case")
+	harness.check_equal(TileBrush.named_tile_source_id(tile_set, "Brick_Old"),
+			TileBrush.named_tile_source_id(tile_set, "Brick Old"), "'_' reads as a space")
+	harness.check_equal(TileBrush.named_tile_source_id(tile_set, "Grass Dark"),
+			TileBrush.named_tile_source_id(tile_set, "Dark Grass"),
+			"the same words in the other order still name the same tile set")
+
+	# Tier 3 measured on its own. The shipping TileSet leaves four of its eight
+	# sources unnamed and the layer names still answer to them — but every fixture
+	# in this file uses PlaceholderTexture2D, which has NO res:// path, so the tier
+	# is invisible unless a real texture is loaded.
+	var tier_layer := TileMapLayer.new()
+	var tier_set := TileSet.new()
+	tier_set.tile_size = Vector2i(8, 8)
+	var unnamed_source := TileSetAtlasSource.new()
+	unnamed_source.resource_name = ""  # exactly as the shipping maps leave them
+	var mud_texture: Texture2D = load("res://assets/map/mud.png")
+	unnamed_source.texture = mud_texture
+	unnamed_source.texture_region_size = Vector2i(8, 8)
+	unnamed_source.create_tile(Vector2i(0, 0))
+	tier_set.add_source(unnamed_source, 11)
+	tier_layer.tile_set = tier_set
+	harness.check_equal(TileBrush.named_tile_source_id(tier_set, "Mud"), 11,
+			"a source nobody named answers to its texture file name (tier 3, real res:// texture)")
+	harness.check_equal(TileBrush.source_label(tier_set, 11), "mud",
+			"…and that is the name the author is offered for it")
+	harness.check_equal(TileBrush.named_tile_source_id(tier_set, "Sand"), -1,
+			"…while a name even the texture does not answer to maps to nothing")
+	# Released the way the other fixtures here are: the layer holds the TileSet.
+	tier_layer.free()
+
+	# Tier 1 before tier 2. A hand-built TileSet that carries BOTH word orders has
+	# to give the exact one, or the answer would depend on the TileSet's listing
+	# order and the same layer would paint a different texture in a different map.
+	var both_layer := TileMapLayer.new()
+	var both_set := TileSet.new()
+	both_set.tile_size = Vector2i(8, 8)
+	var reversed_source := TileSetAtlasSource.new()  # 'Dark Grass' listed FIRST
+	reversed_source.resource_name = "Dark Grass"
+	reversed_source.texture = PlaceholderTexture2D.new()
+	var exact_source := TileSetAtlasSource.new()
+	exact_source.resource_name = "Grass Dark"
+	exact_source.texture = PlaceholderTexture2D.new()
+	both_set.add_source(reversed_source, 0)
+	both_set.add_source(exact_source, 1)
+	both_layer.tile_set = both_set
+	harness.check_equal(TileBrush.named_tile_source_id(both_set, "Grass Dark"), 1,
+			"an exact name wins the same words reordered, even when the reordered source is listed first")
+	harness.check_equal(TileBrush.named_tile_source_id(both_set, "Dark Grass"), 0,
+			"…and the reordered layer name still lands on the source that reads exactly like it")
+	both_layer.free()
+
+	harness.check(TileBrush.names_match("Brick", "Brick Square") == false,
+			"a prefix is not a match: 'Brick' does not answer for 'Brick Square'")
+	harness.check(TileBrush.names_match("Mud", "mud"),
+			"the name predicate ignores case (this is what lets 'Mud' answer to mud.png)")
+	harness.check(TileBrush.names_match("", "Grass") == false, "an empty layer name matches nothing")
+	harness.check(TileBrush.names_match("Grass", "") == false, "and neither does an unnamed tile set")
+
+	harness.check_equal(TileBrush.named_tile_source_id(tile_set, "Sand"), -1,
+			"a layer the TileSet has nothing for maps to nothing")
+	harness.check_equal(TileBrush.named_tile_source_id(tile_set, ""), -1,
+			"an empty name maps to nothing rather than to the first source")
+	harness.check_equal(TileBrush.named_tile_source_id(null, "Grass"), -1,
+			"and a layer with no TileSet maps to nothing")
+
+	# tile_set_names() is what an unmatched layer is told to choose from.
+	var offered: PackedStringArray = TileBrush.tile_set_names(tile_set)
+	harness.check_equal(offered.size(), tile_set.get_source_count(),
+			"every source in the TileSet is offered by name")
+	harness.check(offered.has("Dark Grass") and offered.has("mud"),
+			"named sources report their name and unnamed ones report their texture")
+
+	map.free()
+
+
+# ---------------------------------------------------------------------------
+# The two guards that make the rule visible: a refused paint, an empty palette
+# ---------------------------------------------------------------------------
+
+func _test_palette_guards(harness) -> void:
+	var map: Node = Scaffold.new().build_map()
+	var mud := TileBrush.layer_for_path(map, "tiles/ground/Mud")
+	var grass := TileBrush.layer_for_path(map, "tiles/ground/Grass")
+	var walls := TileBrush.layer_for_path(map, TileBrush.CONTRACT_LAYERS["walls"])
+	var mud_id := int(TileBrush.layer_palette(map, mud, "ground")["source_id"])
+	var grass_id := int(TileBrush.layer_palette(map, grass, "ground")["source_id"])
+
+	harness.check(mud_id != grass_id, "the two ground layers answer to different tile sets")
+	harness.check_equal(TileBrush.tile_refusal_note(map, mud, "ground", mud_id), "",
+			"a layer painting the tile set it is named after is not refused")
+	var refusal := TileBrush.tile_refusal_note(map, mud, "ground", grass_id)
+	harness.check(refusal.begins_with("REFUSED:"), "painting another tile set on it is refused")
+	harness.check(refusal.contains("paints only the tile set it is named after"),
+			"the refusal states the rule, not just 'no'")
+	harness.check(refusal.contains("'Mud'"), "naming the layer the author has selected")
+	harness.check(not TileBrush.list_layer_tiles(map, mud, "ground")
+			.any(func(tile: Dictionary) -> bool: return int(tile["source_id"]) == grass_id),
+			"and the picker never offered that tile in the first place")
+	harness.check_equal(TileBrush.tile_refusal_note(map, mud, "ground", -1), "",
+			"erasing is never refused: it chooses no tile set")
+
+	# A contract layer keeps its whole TileSet: its second source IS the enemy
+	# team's walls, so both ids have to stay paintable.
+	harness.check_equal(TileBrush.tile_refusal_note(map, walls, "walls", 0), "",
+			"the walls layer paints its own team's source")
+	harness.check_equal(TileBrush.tile_refusal_note(map, walls, "walls", 1), "",
+			"…and the other team's source too")
+
+	# THE TREE decides, not the pick-list snapshot: a stale 'walls' kind cannot
+	# open a ground layer's palette.
+	var stale := TileBrush.tile_refusal_note(map, mud, "walls", grass_id)
+	harness.check(not stale.is_empty(),
+			"a stale 'walls' kind cannot make a ground layer paint a foreign tile set")
+
+	# A ground layer the author NAMED 'Walls' is not tiles/walls/Walls.
+	var impostor := TileMapLayer.new()
+	impostor.name = "Walls"
+	impostor.tile_set = mud.tile_set
+	map.get_node(TileBrush.GROUND_CONTAINER).add_child(impostor)
+	harness.check(not TileBrush.keeps_whole_tile_set(map, impostor, "walls"),
+			"a tiles/ground layer merely NAMED 'Walls' is not the contract layer")
+	harness.check_equal(TileBrush.list_layer_tiles(map, impostor, "walls").size(), 0,
+			"nothing in its TileSet is named after it, so it has nothing to paint")
+
+	# Both halves of the "empty control must explain itself" rule.
+	var note := TileBrush.palette_refusal_note(map, impostor, "walls")
+	harness.check(note.contains("no tile set it is named after"),
+			"an empty tile picker says why it is empty")
+	harness.check(note.contains("'Grass'") and note.contains("'mud'"),
+			"…and names the tile sets the layer could be renamed to")
+	harness.check_equal(TileBrush.palette_refusal_note(map, mud, "ground"), "",
+			"a layer that does answer to a tile set is never nagged")
+	harness.check_equal(TileBrush.palette_refusal_note(map, walls, "walls"), "",
+			"nor is a contract layer, which keeps its whole TileSet")
+	var unmatched := TileBrush.tile_refusal_note(map, impostor, "walls", grass_id)
+	harness.check(unmatched.begins_with("REFUSED:"), "a paint on an unmatched layer refuses too")
+	harness.check(unmatched.contains("has no tile set it is named after"),
+			"and says what is missing instead of quoting a source id")
+
+	# The refusal names only what it can honestly know. The set the layer IS allowed
+	# comes from the layer's own TileSet, so it gets a name. The number a refused tile
+	# carried is only a number: source ids collide between TileSets (the ground set
+	# runs 0-7, walls 0-1, trees 0), so a tile that came from somewhere else must not
+	# be blamed on a tile set this layer happens to own — the M7 review pass found
+	# exactly that mislabelling in the first version of this note.
+	var id_only := TileBrush.tile_refusal_note(map, mud, "ground", 900)
+	harness.check(id_only.contains("source 900"), "an unidentified tile is reported by its id")
+	harness.check(id_only.contains("the tile set it last listed"),
+			"…and its provenance is described as the picker's, not claimed as a set of this layer's")
+	harness.check(not id_only.contains("'Grass'") and not id_only.contains("'Brick'")
+			and not id_only.contains("'Water'"),
+			"…never dressed up as one of the tile sets this layer's TileSet does contain")
+
+	# A layer with no TileSet at all gets its OWN explanation: renaming it cannot
+	# help, because there is nothing there to be named after.
+	var ownerless := TileMapLayer.new()
+	ownerless.name = "Patch"
+	harness.check(TileBrush.palette_refusal_note(map, ownerless, "ground")
+			.contains("has no TileSet at all"),
+			"a layer with no TileSet is told that, not told to rename itself")
+	harness.check_equal(TileBrush.tile_refusal_note(map, ownerless, "ground", grass_id), "",
+			"…and it cannot be refused for a tile, because it has no TileSet to hold one")
+	ownerless.free()
+
+	# The guard is not mute when there is no tree to read: kind decides there, and a
+	# 'ground' kind still holds a ground layer to its own tile set.
+	harness.check(not TileBrush.tile_refusal_note(null, mud, "ground", grass_id).is_empty(),
+			"the paint guard still refuses with no map_root — kind decides there too")
+	harness.check_equal(TileBrush.tile_refusal_note(null, walls, "walls", 1), "",
+			"…and still keeps BOTH team sources paintable for a 'walls' kind")
+
+	# impostor is a CHILD of map here (add_child, not just a free-standing layer),
+	# so map.free() releases it — freeing it separately would double-free it.
+	map.free()
 
 
 # ---------------------------------------------------------------------------
@@ -649,6 +906,16 @@ func _test_paint_erase_restore(harness) -> void:
 	TileBrush.restore_cell_state(layer, Vector2i(3, 3), empty_state)
 	harness.check(layer.get_cell_source_id(Vector2i(3, 3)) == -1,
 			"restoring a captured empty state erases the cell again")
+
+	# Pinned Godot 4.7 fact, and the reason both editors bail when their tile pick
+	# list is empty: a paint handed source id -1 is NOT a no-op, it erases. An empty
+	# OptionButton still reports "item 0 selected" with nothing behind it (probed on
+	# 4.7.2), so a paint path that does not check for a real tile would delete ground
+	# the author never asked to remove — under a "Paint tiles" undo label.
+	layer.set_cell(Vector2i(1, 1), 0, Vector2i(0, 0), 0)
+	layer.set_cell(Vector2i(1, 1), -1, Vector2i(-1, -1), 0)
+	harness.check(layer.get_cell_source_id(Vector2i(1, 1)) == -1,
+			"set_cell(coords, -1, …) is an ERASE, not a no-op")
 
 	layer.free()
 

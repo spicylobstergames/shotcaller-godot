@@ -118,7 +118,7 @@ func _test_roundtrip(harness) -> void:
 	blue.add_child(church)
 
 	var walls: TileMapLayer = TileBrush.layer_for_path(map, TileBrush.CONTRACT_LAYERS["walls"])
-	var tiles: Array[Dictionary] = TileBrush.list_layer_tiles(walls)
+	var tiles: Array[Dictionary] = TileBrush.list_layer_tiles(map, walls, "walls")
 	harness.check(not tiles.is_empty(), "the walls layer offers paintable tiles")
 	var source_id := -1
 	var atlas := Vector2i(-1, -1)
@@ -182,6 +182,33 @@ func _test_roundtrip(harness) -> void:
 			"the walls contract layer still follows every ground layer in the reloaded map")
 	harness.check_equal(reloaded_layers[reloaded_layers.size() - 1], "Trees",
 			"and trees is still last")
+
+	# Each ground layer must STILL answer to exactly ONE tile set after the roundtrip
+	# (DECISIONS.md D20). The mapping reads the atlas source's `resource_name` and its
+	# texture's res:// path out of the SAVED TileSet, so a save that dropped either —
+	# or a PackedScene that renumbered the sources — would show up here as a layer
+	# listing nothing, or as a layer listing the whole shared TileSet again.
+	var off_rule := 0
+	var own_ids: Array[int] = []
+	for entry in TileBrush.paintable_layers(reloaded):
+		if String(entry["kind"]) != "ground":
+			continue
+		var ground_layer := TileBrush.layer_for_path(reloaded, String(entry["path"]))
+		var ground_tiles: Array[Dictionary] = \
+				TileBrush.list_layer_tiles(reloaded, ground_layer, "ground")
+		var distinct: Array[int] = []
+		for tile in ground_tiles:
+			var tile_source := int(tile["source_id"])
+			if not distinct.has(tile_source):
+				distinct.append(tile_source)
+		if distinct.size() != 1:
+			off_rule += 1
+		elif not own_ids.has(distinct[0]):
+			own_ids.append(distinct[0])
+	harness.check_equal(off_rule, 0,
+			"every reloaded ground layer lists EXACTLY ONE tile set — the one it is named after")
+	harness.check_equal(own_ids.size(), Scaffold.GROUND_LAYERS.size(),
+			"…and the eight reloaded layers answer to eight DIFFERENT tile sets, read back out of the saved TileSet")
 
 	var after: Array = Validator.new().validate(reloaded)
 	harness.check(_errors(after).is_empty(),

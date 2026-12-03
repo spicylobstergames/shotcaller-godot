@@ -63,6 +63,7 @@ func run(harness) -> void:
 		_test_mode_panel(harness, editor)
 		_test_mirror_toggle(harness, editor)
 		_test_layer_reorder(harness, editor)
+		_test_layer_tile_sets(harness, editor)
 		_test_move_building(harness, editor)
 		_test_move_lane_point(harness, editor)
 		_test_move_wiring(harness, editor)
@@ -857,6 +858,148 @@ func _test_layer_reorder(harness, editor) -> void:
 	editor._set_mode("")
 
 
+# ---------------------------------------------------------------------------
+# One tile set per layer: the picker narrows to the set the layer is named
+# after, the paint path guards on its own, and both say out loud what they do
+# ---------------------------------------------------------------------------
+
+func _test_layer_tile_sets(harness, editor) -> void:
+	var map: Node = editor.map_root
+	var ui = ui_of(editor)
+	if map == null or ui == null:
+		harness.check(false, "the tile-set tests need a map and its UI")
+		return
+
+	# 1. Entering Tiles mode names the tile set the selected layer paints with.
+	#    The picker now offers one texture's tiles instead of the shared ground
+	#    TileSet's 355, so this is the moment the author needs to be told.
+	editor._set_mode("")
+	ui.mode_requested.emit("tile")
+	harness.check(editor.mode == "tile", "Tiles mode is active for the tile-set tests")
+	harness.check(_last_log_line(ui).contains("paints only the tile set it is named after"),
+			"entering Tiles mode says which tile set the selected layer paints with")
+
+	# 2. Every ground layer's tile dropdown holds exactly ONE tile set — the one its
+	#    name answers to — and the eight layers hold eight different ones. Asserted
+	#    through names, because source ids are a TileSet ordering detail.
+	var seen: Array[int] = []
+	for layer_name in Scaffold.GROUND_LAYERS:
+		var path := "%s/%s" % [TileBrush.GROUND_CONTAINER, layer_name]
+		_select_layer(ui, path)
+		var sources := _tile_set_sources(ui._picker_tiles)
+		harness.check(not ui._tile_option.disabled, "'%s' offers a paintable tile picker" % layer_name)
+		harness.check_equal(sources.size(), 1, "'%s' offers tiles from exactly one tile set" % layer_name)
+		if sources.is_empty():
+			continue
+		harness.check(not seen.has(sources[0]),
+				"and it is a tile set no other ground layer was offered")
+		seen.append(sources[0])
+		var layer := TileBrush.layer_for_path(map, path)
+		var label := TileBrush.source_label(layer.tile_set, sources[0])
+		harness.check(TileBrush.names_match(layer_name, label),
+				"'%s' answers to the tile set '%s'" % [layer_name, label])
+	harness.check_equal(seen.size(), Scaffold.GROUND_LAYERS.size(),
+			"eight ground layers answer to eight different tile sets")
+
+	# 3. The exception is the contract layer, and it is a gameplay one: the walls
+	#    TileSet's sources ARE teams, so 'Walls' keeps every source in its TileSet.
+	_select_layer(ui, "tiles/walls/Walls")
+	var wall_sources := _tile_set_sources(ui._picker_tiles)
+	var walls: TileMapLayer = TileBrush.layer_for_path(map, TileBrush.CONTRACT_LAYERS["walls"])
+	harness.check(wall_sources.size() == walls.tile_set.get_source_count() and wall_sources.size() >= 2,
+			"the walls layer keeps BOTH team sources — its whole TileSet")
+
+	# 4. Painting with the layer's own tile set works, through the real click path.
+	_select_layer(ui, "tiles/ground/Mud")
+	var mud: TileMapLayer = TileBrush.layer_for_path(map, "tiles/ground/Mud")
+	var mud_cells_before := mud.get_used_cells().size()
+	var mud_target: Vector2 = _viewport_of(editor, mud, Vector2i(24, 32))
+	editor._handle_tile_input(_click(mud_target, true))
+	editor._commit_pending()
+	harness.check(mud.get_used_cells().size() > mud_cells_before,
+			"a layer paints with the tile set it is named after")
+
+	# 5. The guard is the host's, not the picker's. The way a foreign tile really
+	#    reaches the paint path is a pick list that was never rebuilt: selecting a
+	#    layer through OptionButton.select() does NOT emit item_selected (probed on
+	#    4.7.2 — the very reason _select_layer refreshes by hand), so a selection
+	#    without a rebuild leaves the PREVIOUS layer's tiles in the list.
+	_select_layer(ui, "tiles/walls/Walls")
+	var stale_tiles := _tile_set_sources(ui._picker_tiles)
+	for i in ui._layer_option.item_count:
+		if ui._layer_option.get_item_metadata(i) == "tiles/ground/Mud":
+			ui._layer_option.select(i)  # deliberately NO refresh_tile_picker()
+			break
+	harness.check_equal(ui.selected_layer_path(), "tiles/ground/Mud", "the layer selection moved")
+	harness.check_equal(_tile_set_sources(ui._picker_tiles), stale_tiles,
+			"…and the tile list is still the walls layer's — a stale pick list, as designed")
+	var log_before := String(ui._log.text)
+	var foreign_cells_before := mud.get_used_cells().size()
+	editor._handle_tile_input(_click(mud_target, true))
+	editor._commit_pending()
+	harness.check_equal(mud.get_used_cells().size(), foreign_cells_before,
+			"a tile from another tile set is refused: nothing is painted")
+	harness.check(editor._stroke.is_empty(), "and the refused paint never opened a stroke or an undo action")
+	harness.check(_last_log_line(ui).contains("REFUSED:"), "the refusal reaches the log")
+	harness.check(_last_log_line(ui).contains("paints only the tile set it is named after"),
+			"stating the rule rather than just refusing")
+	harness.check(_last_log_line(ui).contains("'Mud'"), "naming the layer the author has selected")
+	# The refused tile is reported by ID, not by name. Source ids collide between
+	# TileSets — the tile in the picker here is source 0 of the WALLS TileSet, whose
+	# name is 'Wall Blue', while source 0 of the ground TileSet this layer shares is
+	# 'Ground' — so a note that labelled it from the target layer's TileSet would
+	# tell the author a tile set the tile never came from.
+	harness.check(_last_log_line(ui).contains("of the tile set it last listed"),
+			"and it says where the tile came from as honestly as it can: the picker's listing, by id")
+	harness.check(not _last_log_line(ui).contains("'Wall Blue'"),
+			"…never naming a tile set it has no way to identify")
+	ui.refresh_tile_picker()  # the picker catches back up with the selection
+
+	# 6. A ground layer named after NOTHING in the TileSet: the dropdown reads
+	#    "no tiles", and says why — once per state, not once per refresh.
+	var hand := TileMapLayer.new()
+	hand.name = "Sand"
+	hand.tile_set = mud.tile_set
+	map.get_node(TileBrush.GROUND_CONTAINER).add_child(hand)
+	ui.refresh_tile_picker()
+	_select_layer(ui, "tiles/ground/Sand")
+	harness.check_equal(ui._tile_option.item_count, 1, "an empty palette keeps one placeholder item")
+	harness.check_equal(ui._tile_option.get_item_text(0), "no tiles", "…which honestly reads 'no tiles'")
+	harness.check(_last_log_line_with(ui, "no tile set it is named after").contains("no tiles to paint with"),
+			"and the log says why the picker is empty")
+	harness.check(_last_log_line_with(ui, "no tile set it is named after").contains("'mud'"),
+			"naming tile sets the layer could be renamed to")
+	var log_before_repeat := String(ui._log.text)
+	_select_layer(ui, "tiles/ground/Sand")
+	harness.check_equal(String(ui._log.text), log_before_repeat,
+			"the same state is reported once, not once per click")
+	var hand_cells_before := hand.get_used_cells().size()
+	editor._handle_tile_input(_click(_viewport_of(editor, hand, Vector2i(24, 32)), true))
+	editor._commit_pending()
+	harness.check_equal(hand.get_used_cells().size(), hand_cells_before,
+			"and a layer with no tile set cannot be painted into")
+	# ...because the paint path STOPPED, and said so. An empty pick list hands over a
+	# tile with no source_id, and a paint handed source -1 is not a no-op: set_cell
+	# ERASES (pinned in test_tile_brush_logic.gd). Without this bail a left-click on
+	# 'Sand' would have deleted the ground under it and called it "Paint tiles".
+	harness.check(_last_log_line(ui).contains("No tile selected — the picker has nothing for the"),
+			"the paint path says it stopped because the picker offered nothing")
+	harness.check(_last_log_line(ui).contains("tiles/ground/Sand"),
+			"…naming the layer it refused to paint on")
+	# Leave the map exactly as the tests that follow expect it: no extra layer,
+	# no open mode. `hand` is a CHILD of the editor's own map, so it is detached
+	# and freed here rather than being freed under its parent.
+	map.get_node(TileBrush.GROUND_CONTAINER).remove_child(hand)
+	hand.free()
+	ui.refresh_tile_picker()
+	var expected_ground: Array[String] = []
+	for layer_name in Scaffold.GROUND_LAYERS:
+		expected_ground.append(layer_name)
+	harness.check_equal(_ground_child_names(map.get_node(TileBrush.GROUND_CONTAINER)), expected_ground,
+			"the hand-added layer is gone, so later tests see the scaffold's own ground layers")
+	editor._set_mode("")
+
+
 # Pick a layer in the dropdown by its PATH (the pick list is the map's order, so
 # an index is not a stable address once layers are reordered) and then run the
 # same rebuild a real click triggers: OptionButton.select() does NOT emit
@@ -890,6 +1033,18 @@ func _has_log(ui, needle: String) -> bool:
 	return needle in String(ui._log.text)
 
 
+# Which TILE SETS a pick list offers, as the distinct source ids it carries, in
+# first-seen order. A ground layer's list must hold exactly one; the walls
+# layer's must hold its TileSet's whole set (its sources ARE the two teams).
+func _tile_set_sources(tiles: Array[Dictionary]) -> Array[int]:
+	var sources: Array[int] = []
+	for tile in tiles:
+		var source_id: int = int(tile["source_id"])
+		if not sources.has(source_id):
+			sources.append(source_id)
+	return sources
+
+
 # The newest line the editor logged. `log_line()` ends every line with "\n", so the
 # last element of a split is empty and the newest line is the one before it. Used
 # where the test must know WHICH thing the editor said last, not merely that it
@@ -898,6 +1053,18 @@ func _last_log_line(ui) -> String:
 	var lines: Array = String(ui._log.text).split("\n")
 	for i in range(lines.size() - 1, -1, -1):
 		if String(lines[i]).strip_edges() != "":
+			return String(lines[i])
+	return ""
+
+
+# The NEWEST log line that talks about a subject, found by searching backwards for
+# a needle. A note is not always the very last line — selecting a layer reports the
+# empty-palette note and then the Move buttons' note — so an assertion about the
+# WORDING of one note needs that note's line, not whatever was said last.
+func _last_log_line_with(ui, needle: String) -> String:
+	var lines: Array = String(ui._log.text).split("\n")
+	for i in range(lines.size() - 1, -1, -1):
+		if String(lines[i]).contains(needle):
 			return String(lines[i])
 	return ""
 

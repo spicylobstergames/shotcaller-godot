@@ -61,6 +61,19 @@ var _ground_watch: Node = null
 # The last "these Move buttons are disabled because…" note this dock logged, so the
 # same state is only reported once (_report_move_refusal).
 var _last_move_note := ""
+# The last "this layer has no tiles because no tile set is named after it" note,
+# deduplicated the same way (_report_palette_note).
+var _last_palette_note := ""
+
+
+# A different edited scene is a new STATE. Both notes are deduplicated by their
+# TEXT, so a scene whose layer has the same name as the previous scene's would
+# reproduce a byte-identical note and never be explained again — the silent-control
+# case the notes exist to prevent. The plugin drops these memories whenever it
+# rebinds the picker to another scene root.
+func forget_refusal_notes() -> void:
+	_last_move_note = ""
+	_last_palette_note = ""
 
 
 func _ready() -> void:
@@ -371,6 +384,7 @@ func refresh_tile_picker() -> void:
 	_update_layer_move_buttons()
 
 	var layer := _picker_layer()
+	_report_palette_note(layer)
 
 	# Block sizes: powers of two up to the layer's full-tile cell count.
 	_block_option.clear()
@@ -390,7 +404,7 @@ func refresh_tile_picker() -> void:
 
 	# Tiles, with a preview icon per entry.
 	_tile_option.clear()
-	var tiles := TileBrush.list_layer_tiles(layer)
+	var tiles := TileBrush.list_layer_tiles(map_root, layer, selected_layer_kind())
 	if tiles.is_empty():
 		_tile_option.disabled = true
 		_tile_option.add_item("no tiles")
@@ -448,6 +462,21 @@ func _report_move_refusal() -> void:
 		log_line(note)
 
 
+# Say out loud why the tile picker reads "no tiles": a layer paints the tile set it
+# is named after, so a ground layer whose name matches no tile set in its TileSet has
+# an empty picker, and an empty dropdown explains nothing by itself. Called from
+# refresh_tile_picker, so it covers the paths the author cannot reach any other way
+# (a scene switch, an editor-side undo that changed the tree, a hand-added layer).
+func _report_palette_note(layer: TileMapLayer) -> void:
+	var note := TileBrush.palette_refusal_note(EditorInterface.get_edited_scene_root(), layer,
+			selected_layer_kind())
+	if note == _last_palette_note:
+		return
+	_last_palette_note = note
+	if note != "" and _log != null:
+		log_line(note)
+
+
 # The buttons only ASK; the move and its undo action belong to the plugin
 # (only an EditorPlugin has get_undo_redo()).
 func _request_layer_move(delta: int) -> void:
@@ -458,7 +487,8 @@ func _request_layer_move(delta: int) -> void:
 
 
 func _picker_tiles() -> Array[Dictionary]:
-	return TileBrush.list_layer_tiles(_picker_layer())
+	return TileBrush.list_layer_tiles(EditorInterface.get_edited_scene_root(), _picker_layer(),
+			selected_layer_kind())
 
 
 # res:// path of the building scene the palette has selected ("" when empty).

@@ -60,7 +60,40 @@ STEP_TIMEOUT="${STEP_TIMEOUT:-180}"
 #        that a note is reported once per state, not once per click.
 #   +3   the walls guard is about the walls LAYER: a stale or unresolved pick kind
 #        cannot let a stroke into it, while the ground layers stay unguarded.
-EXPECTED_UNIT_TESTS="${EXPECTED_UNIT_TESTS:-991}"
+# 991 -> 1152 for the single-tile-set-per-layer rule (DECISIONS.md D20):
+#   +104 test_tile_brush_logic.gd: the name -> atlas-source mapping read off the REAL
+#        shipping TileSet (all eight layer names, the reversed 'Dark Grass', the four
+#        sources nobody named, case, '_', and the two sources that share grass.png so
+#        a NAME has to beat a TEXTURE for the base layer); tier 3 measured on its own
+#        with a REAL res:// texture, because every fixture in this file uses
+#        PlaceholderTexture2D and has no path to match on; tier order pinned the other
+#        way too (an exact name beats the same words reordered, even when the
+#        reordered source is listed FIRST); list_layer_tiles now returns ONE tile set
+#        for a ground layer and the whole TileSet for the two contract layers (Walls'
+#        sources ARE the teams, and the trees layer outranks a stale pick kind); the
+#        paint guard (own set allowed, a foreign set refused in words that reports the
+#        foreign tile by ID rather than naming a tile set it cannot identify, erase
+#        never refused, a stale 'walls' kind cannot open a ground layer's palette
+#        because the TREE decides, a tiles/ground layer merely NAMED 'Walls' stays
+#        restricted, and no map_root does not mute the guard); the empty-palette note
+#        plus the DIFFERENT note for a layer with no TileSet at all (renaming it cannot
+#        help); and a pinned Godot 4.7 fact — set_cell(coords, -1, …) is an ERASE,
+#        which is why a paint path must bail on an empty pick list.
+#   +55  test_map_editor_tools.gd: the same rule driven through the real runtime
+#        editor — Tiles mode says which set the layer paints, each ground layer's
+#        dropdown holds exactly one set and eight layers get eight different ones,
+#        Walls keeps both team sources, a stroke with the layer's own set paints, a
+#        foreign tile reaching the paint path (a pick list never rebuilt, the
+#        documented OptionButton.select() quirk) paints NOTHING and opens no undo
+#        action while the refusal lands in the log WITHOUT naming a tile set it cannot
+#        identify, and a layer named after nothing reads "no tiles", explains itself
+#        once per state, and says out loud that it refuses to be painted into.
+#   +2   test_map_store.gd: every ground layer still lists EXACTLY ONE tile set after
+#        the save/load roundtrip and the eight reloaded layers answer to eight
+#        DIFFERENT ones (the mapping reads the SAVED TileSet's resource_name and its
+#        texture's res:// path — a whole shared TileSet coming back would mean the
+#        mapping was lost in the save).
+EXPECTED_UNIT_TESTS="${EXPECTED_UNIT_TESTS:-1152}"
 
 # Godot binary: argument > GODOT env var > "godot" on PATH.
 GODOT="${1:-${GODOT:-godot}}"

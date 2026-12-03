@@ -90,6 +90,10 @@ func _sync_dock_to_scene() -> void:
 	if root == _picker_scene:
 		return
 	_picker_scene = root
+	# The notes the dock deduplicates by TEXT describe the scene that was here
+	# before; drop them so the next scene's identically named layer is explained
+	# rather than silently swallowed.
+	_dock.forget_refusal_notes()
 	_dock.refresh_tile_picker()
 
 
@@ -397,7 +401,26 @@ func _set_tile_mode(active: bool) -> void:
 			if guard != "":
 				_dock.log_line(guard)
 			else:
-				_dock.log_line("Paint-tiles ON: '%s' layer — left-click paints, right-click erases, drag works, Escape exits." % path)
+				# Say which tile set this layer answers to: a layer paints the ONE
+				# tile set it is named after, so the picker now holds one texture's
+				# tiles rather than the whole TileSet's. The two contract layers are
+				# the exception and say why (Walls needs both of its team sources).
+				var palette: Dictionary = TileBrush.layer_palette(map_root, layer,
+						_dock.selected_layer_kind())
+				if palette.is_empty():
+					_dock.log_line(("Paint-tiles ON: '%s' layer paints its whole TileSet (%s) — gameplay "
+							+ "reads this layer by name, so every tile set in it stays paintable. "
+							+ "Left-click paints, right-click erases, drag works, Escape exits.") % [
+									path, ", ".join(TileBrush.tile_set_names(layer.tile_set))])
+				elif int(palette["source_id"]) >= 0:
+					_dock.log_line(("Paint-tiles ON: '%s' layer paints only the tile set it is named after "
+							+ "— '%s' (%d tiles). Left-click paints, right-click erases, drag works, "
+							+ "Escape exits.") % [path, String(palette["name"]), int(palette["tiles"])])
+				else:
+					# An empty palette already has its own note in refresh_tile_picker,
+					# which names the tile sets the layer could be renamed to.
+					_dock.log_line(("Paint-tiles ON: '%s' layer — left-click paints, right-click erases, "
+							+ "drag works, Escape exits.") % path)
 	else:
 		_dock.log_line("Paint-tiles OFF.")
 	update_overlays()
@@ -411,9 +434,27 @@ func _paint_at(viewport_pos: Vector2, erase: bool) -> void:
 	var layer := TileBrush.layer_for_path(map_root, path)
 	if layer == null:
 		return
+	# The layer dropdown is live: it can change while a button is held. Close the
+	# stroke so the new layer gets its own undo action AND its own guards, instead
+	# of having its cells land inside the action opened for the layer the drag
+	# started on. (The runtime editor does this since M7; the two editors now match.)
+	if not _stroke.is_empty() and layer != _stroke.get("layer"):
+		_commit_stroke()
 	var cell_size := TileBrush.cell_size_of(layer)
 	if cell_size == Vector2i.ZERO:
 		_dock.log_line("The '%s' layer has no TileSet — nothing to paint." % path)
+		return
+	# Read the picked tile BEFORE the stroke opens: the palette guard below needs
+	# its source id, and a refusal must never leave an action open
+	# (EditorUndoRedoManager has no cancel_action() either).
+	var tile: Dictionary = {} if erase else _dock.selected_tile()
+	# An empty pick list — "no tiles" — reads as selected item 0 with nothing behind
+	# it, which is a Dictionary with no source_id. Painting with it would reach
+	# set_cell(coords, -1, …) and ERASE the layer under a "Paint tiles" label: a
+	# left-click destroying ground the author did not ask to remove. Erase passes
+	# -1 on purpose; a paint may not.
+	if not erase and tile.is_empty():
+		_dock.log_line("No tile selected — the picker has nothing for the '%s' layer." % path)
 		return
 	if _stroke.is_empty():
 		# The guard decides by KIND (only the walls layer is guarded; the ground
@@ -422,6 +463,15 @@ func _paint_at(viewport_pos: Vector2, erase: bool) -> void:
 		var guard := TileBrush.walls_guard_message(map_root, _dock.selected_layer_kind(), layer)
 		if guard != "":
 			_dock.log_line(guard)
+			return
+		# A layer paints the ONE tile set it is named after. The dock's picker
+		# lists only that set's tiles, so this catches a tile that arrives anyway
+		# — a pick list that has not caught up with the tree, or a stroke built
+		# from a pick the caller made itself. Refused before the action opens.
+		var palette_guard := TileBrush.tile_refusal_note(map_root, layer,
+				_dock.selected_layer_kind(), int(tile.get("source_id", -1)))
+		if palette_guard != "":
+			_dock.log_line(palette_guard)
 			return
 		# One undo_redo action per stroke: every cell touched records its
 		# previous paint state (see _paint_cell_in_stroke).
@@ -439,7 +489,6 @@ func _paint_at(viewport_pos: Vector2, erase: bool) -> void:
 	else:
 		cells = TileBrush.block_cells(TileBrush.viewport_to_cell(layer, viewport_pos, camera),
 				_dock.selected_block_cells())
-	var tile: Dictionary = {} if erase else _dock.selected_tile()
 	var source_id: int = -1 if erase else tile.get("source_id", -1)
 	var atlas: Vector2i = Vector2i(-1, -1) if erase else tile.get("atlas_coords", Vector2i(-1, -1))
 	var mirror_size := TileBrush.mirror_size_for(layer)

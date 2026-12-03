@@ -116,7 +116,9 @@ var _picker_layers: Array[Dictionary] = []
 # The last "these Move buttons are disabled because…" note this panel logged, so the
 # same state is only ever reported once (#_report_move_refusal).
 var _last_move_note := ""
-
+# The last "this layer has no tiles because no tile set is named after it" note,
+# deduplicated the same way (#_report_palette_note).
+var _last_palette_note := ""
 
 
 func _ready() -> void:
@@ -408,9 +410,21 @@ func _emit_no_payload(signal_name: String) -> void:
 # ---------------------------------------------------------------------------
 
 func set_map_root(map: Node2D) -> void:
+	forget_refusal_notes()
 	map_root = map
 	refresh_lanes()
 	refresh_tile_picker()
+
+
+# A new map is a new STATE. The reason a Move button was greyed, or a picker stood
+# empty, on the map that was here before describes a layer this panel no longer has
+# — and because both notes are deduplicated by their TEXT, the next map's identically
+# named layer would produce a byte-identical note and be swallowed. That is exactly
+# the silent-control case the notes exist to prevent, so the memories are dropped
+# with the map they describe.
+func forget_refusal_notes() -> void:
+	_last_move_note = ""
+	_last_palette_note = ""
 
 
 func set_map_name(name: String) -> void:
@@ -544,6 +558,10 @@ func refresh_tile_picker() -> void:
 		_tile_option.disabled = true
 		_tile_option.add_item("no tiles")
 		_block_option.disabled = true
+		# Clear any palette note carried over from the map that was here before: a
+		# note naming a layer this picker no longer has would otherwise swallow the
+		# next real one, because the dedup is per STATE and this is a new state.
+		_report_palette_note(map_root, null, "")
 		_update_layer_move_buttons()
 		return
 
@@ -561,6 +579,7 @@ func refresh_tile_picker() -> void:
 	_layer_option.select(layer_selection)
 
 	var layer: TileMapLayer = TileBrush.layer_for_path(map_root, selected_layer_path())
+	_report_palette_note(map_root, layer, selected_layer_kind())
 	if layer == null:
 		_tile_option.disabled = true
 		_tile_option.add_item("no tiles")
@@ -588,7 +607,7 @@ func refresh_tile_picker() -> void:
 				break
 	_block_option.select(block_selection)
 
-	_picker_tiles = TileBrush.list_layer_tiles(layer)
+	_picker_tiles = TileBrush.list_layer_tiles(map_root, layer, selected_layer_kind())
 	if _picker_tiles.is_empty():
 		_tile_option.disabled = true
 		_tile_option.add_item("no tiles")
@@ -658,6 +677,23 @@ func _report_move_refusal() -> void:
 	if note == _last_move_note:
 		return
 	_last_move_note = note
+	if note != "" and _log != null:
+		log_line(note)
+
+
+# Say out loud why a layer's tile dropdown reads "no tiles". A layer paints the tile
+# set it is named after, so a ground layer whose name matches no tile set in its
+# TileSet ('Sand' in a map whose TileSet offers grass and mud) has an empty picker,
+# and an empty dropdown on its own explains nothing — the same reasoning that made the
+# greyed Move buttons explain themselves. A layer with no TileSet at all gets a
+# different sentence, because renaming it could not help. Reported once per STATE, on
+# every rebuild path, including the ones where the controls are hidden; the caller
+# passes the map whose tree decides, which is not necessarily this panel's member.
+func _report_palette_note(map: Node, layer: TileMapLayer, kind: String) -> void:
+	var note := TileBrush.palette_refusal_note(map, layer, kind)
+	if note == _last_palette_note:
+		return
+	_last_palette_note = note
 	if note != "" and _log != null:
 		log_line(note)
 
