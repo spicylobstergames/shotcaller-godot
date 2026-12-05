@@ -34,7 +34,10 @@ Tile-map battlefields and everything that populates them.
   texture — that layer is **named after** (`Mud` paints mud tiles, `Brick Square`
   brick-square tiles, `Grass Dark` the source the TileSet calls `Dark Grass`),
   while `Walls` and `Trees` keep their whole TileSet because Walls' sources ARE the
-  two teams — `DECISIONS.md` D20; a layer named after nothing in its TileSet reads
+  two teams — `DECISIONS.md` D20; that picker is the same control in both editors
+  (`addons/map_editor/tile_picker.gd`) and opens as a **preview grid three tiles
+  wide**, one 64px preview per tile, the rest of the atlas scrolling inside the
+  popup (`DECISIONS.md` D21); a layer named after nothing in its TileSet reads
   "no tiles" and says what to rename it to, while a layer with no TileSet at all says
   that instead, and in both cases a click refuses out loud rather than erasing), and Move
   up / Move down reorder a ground layer, one Ctrl+Z step each), and **Draw lanes**
@@ -67,10 +70,12 @@ Tile-map battlefields and everything that populates them.
   Open/Refresh/New, name entry, Save/Delete/Validate/Play, Exit; Tiles: Mirror
   paint, layer dropdown with Move layer up/down, block, tile pickers — and the
   picker offers only the selected layer's own tile set, the one its name answers
-  to, so entering Tiles mode logs which set that is) and never
+  to, so entering Tiles mode logs which set that is; clicking it opens a preview
+  grid **three tiles wide** in its own popup, which is the one transient exception
+  to the no-scroll rule) and never
   scrolls — Undo/Redo and the log
-  are always visible, and the log is the **only** scrolling region (so the mouse
-  wheel over it scrolls the log, over the map it zooms).
+  are always visible, and the log is the **only** scrolling region in the panel (so the
+  mouse wheel over it scrolls the log, over the map it zooms).
   **Move = right-click drag (M6):** in Lanes mode a right-press grabs the nearest
   **lane point** and drags it, in Buildings mode the nearest **building**
   (pre-placed ones included) measured against its **selection footprint** — the

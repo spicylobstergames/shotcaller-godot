@@ -678,3 +678,72 @@ Manual residue: what the narrower pickers feel like under a live cursor in both 
 — whether one texture's worth of tiles (4 for `Ground`, 47 for `Grass`, 51 for `Mud`) is
 easier to read than the shared TileSet's 355 — and whether the dock's canvas clicks feel
 right now that an empty picker refuses out loud (`plans/M8.md`).
+
+## D21 — The tile picker is a preview grid three textures wide
+
+**Decision:** the tile picker in BOTH editors is one shared control,
+`addons/map_editor/tile_picker.gd`: a `Button` whose face keeps reading the picked
+tile's label exactly as the `OptionButton`'s did, opening its own `PopupPanel` →
+`ScrollContainer` → `GridContainer` **three cells wide**, one 64px preview per cell,
+its `(source, atlas)` label in the cell's tooltip. The popup is capped at 320px tall
+and scrolls its own overflow, which makes it the ONE transient scrollable region in
+either editor: the M6 rule that nothing in the panels scrolls out of reach stands
+unchanged, because a popup is a window the author opens on purpose and closes on a
+pick, not a control sitting in the tool panel. The preview box drops 96px → 64px,
+and the picker keeps the dropdown's API — `clear` / `add_item` / `item_count` /
+`get_item_text` / `select` / `selected` / `disabled` / `item_selected` — so neither
+host's selection code changed and `select()` keeps the engine's "a state change is
+not a click" behaviour.
+
+**Alternatives:** (1) *Keep the `OptionButton` and shrink the icons.* Rejected: an
+`OptionButton` popup is a `PopupMenu`, and a `PopupMenu` is one item per row with no
+column layout of any kind in 4.7.2 — smaller previews would not make the list wider,
+it would only make 47 rows of them shorter, and the 96px box existed because an 8px
+atlas cell is unreadable at native size. (2) *An inline 3-wide grid inside TileTools.*
+Rejected: 16 rows of previews means a ScrollContainer **in the panel**, which is
+exactly what M6 ruled out, and TileTools would then be taller than the window. (3)
+*Paginate the tile list behind a "more" button.* Rejected: it hides the shape of the
+atlas, which is the thing an author is looking at when choosing an autotiling tile,
+and it adds state to a picker that has none.
+
+**Why:** measured against the shipping ground TileSet, a ground layer's picker is one
+texture's tiles (D20) — 4 for `Ground`, 47 for `Grass` and `Dark Grass`, 55 for `Brick`
+— so at 96px per row one dropdown was a 47-to-55-row stack ~4700px tall against a
+window whose viewport is 800x600: only the first handful was ever reachable, and the
+rest was unreachable rather than merely out of view. Three across is 3×64 + 2×6 = 204px
+wide and 16 rows = 1114px tall, which capped to 320px fits on screen with the rest of
+the atlas inside the popup where it can be scrolled. Measured on 4.7.2 through the real
+editor scene with `Grass` selected: the grid is `204 x 1114`, the scroller it sits in is
+`212 x 320` (the cap), the popup `220 x 328`, and once the layout has sorted the
+`ScrollContainer`'s vertical bar reports `visible = true`, `max_value = 1114`,
+`page = 320` — the atlas really is scrollable rather than clipped. Engine facts probed on 4.7.2 while
+building it: 4.7.2's `PopupPanel` has no `post_popup()`/`popup_post()` (`Window.popup(rect)`
+is the non-exclusive open), a `ScrollContainer` asks for no height of its own — its
+minimum size is (content, 0), which is what lets the cap decide the popup's height —
+and `GridContainer` spacing comes from the theme constants `h_separation`/`v_separation`,
+so a `separation` override is stored and never consulted. The two editors' pickers are
+now the same file rather than the same wording maintained twice.
+
+**Consequences:** `editor_ui.gd`'s `TILE_ICON_PX` is gone (the picker's `PICKER_ICON_PX`
+is the one number); `tile_brush_logic.tile_icon()`'s 96 default stays — pinned by
+`test_tile_brush_logic.gd` — but its comment no longer claims the dock uses it, because
+callers now pass the size they lay out with. The grid cells are toggle `Button`s lit
+with `set_pressed_no_signal`, so moving the selection can never look like a click on
+another tile, and clicking the cell that is already lit re-lights it: the picker is
+never left holding nothing, which matters because a picker holding nothing is the state
+the D20 bail exists to catch. `BaseButton` has no `press()` to call headless, so the
+cell click is driven through its own `toggled` path in the tests. The parity claim is
+pinned both halves: the runtime side by the control's own `resource_path`, and the dock
+half — editor-only, never instantiated headless — by reading `editor_dock.gd`'s source
+for the same preload. The scroll-containment helper in `test_map_editor_tools.gd` no
+longer descends into `Window` children, which is the difference this change draws: the
+panels never scroll, a popup scrolls its own overflow. Pin 1152 -> 1178. No shipping map
+files changed, no golden re-record (the editor is not in the golden path).
+
+Manual residue: what three-wide actually feels like under a live cursor in both editors —
+whether the scrollbar that the layout does take (measured headless: visible, `max_value`
+1114, `page` 320) is comfortable to drag on a 16-row atlas, whether 64px previews are
+big enough to tell a `Grass` corner tile from a `Grass Dark` one, whether the popup lands
+where the author expects it under the picker's face, and whether the same popup behaves
+inside the Godot editor's dock panel as it does in the running game (`plans/M8.md`, and
+the D20 residue about what the narrower pickers feel like).
