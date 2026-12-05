@@ -53,6 +53,7 @@ const EditorUI = preload("res://map/editor/editor_ui.gd")
 const LaneLogic = preload("res://addons/map_editor/lane_logic.gd")
 const Scaffold = preload("res://addons/map_editor/map_scaffold.gd")
 const TileBrush = preload("res://addons/map_editor/tile_brush_logic.gd")
+const TilePicker = preload("res://addons/map_editor/tile_picker.gd")
 
 
 func run(harness) -> void:
@@ -64,6 +65,7 @@ func run(harness) -> void:
 		_test_mirror_toggle(harness, editor)
 		_test_layer_reorder(harness, editor)
 		_test_layer_tile_sets(harness, editor)
+		_test_tile_picker_grid(harness, editor)
 		_test_move_building(harness, editor)
 		_test_move_lane_point(harness, editor)
 		_test_move_wiring(harness, editor)
@@ -96,7 +98,8 @@ func _test_boot(harness, editor) -> void:
 	harness.check(_visible_tools(ui) == ["map"], "only Map mode's controls are shown at boot")
 
 	# The UI contract: a top-right ModePanel row, a left ToolPanel, no
-	# ScrollContainer anywhere, and the log carrying the only scrollbar.
+	# ScrollContainer anywhere in the panels, and the log carrying the only
+	# scrollbar there.
 	var mode_panel = ui.get_node_or_null("ModePanel/ModeButtons")
 	harness.check(mode_panel != null, "the top-right ModePanel holds a ModeButtons row")
 	if mode_panel == null:
@@ -105,7 +108,8 @@ func _test_boot(harness, editor) -> void:
 			"the left ToolPanel holds its Tools box directly (no scroll box)")
 	var scrollers: Array[Node] = []
 	_collect_scroll_containers(ui, scrollers)
-	harness.check(scrollers.is_empty(), "no ScrollContainer exists: the log is the only scrolling region")
+	harness.check(scrollers.is_empty(),
+			"no ScrollContainer in either panel: the log is the only scrolling region (a picker popup is its own window)")
 	harness.check(_log_contract_ok(ui),
 			"the log expands, follows, stops the mouse and scrolls its own overflow")
 	harness.check(_panels_stop_mouse(ui),
@@ -965,6 +969,8 @@ func _test_layer_tile_sets(harness, editor) -> void:
 	_select_layer(ui, "tiles/ground/Sand")
 	harness.check_equal(ui._tile_option.item_count, 1, "an empty palette keeps one placeholder item")
 	harness.check_equal(ui._tile_option.get_item_text(0), "no tiles", "…which honestly reads 'no tiles'")
+	harness.check_equal(ui._tile_option.text, "no tiles",
+			"…and says it on its own face too, not only inside the popup")
 	harness.check(_last_log_line_with(ui, "no tile set it is named after").contains("no tiles to paint with"),
 			"and the log says why the picker is empty")
 	harness.check(_last_log_line_with(ui, "no tile set it is named after").contains("'mud'"),
@@ -998,6 +1004,119 @@ func _test_layer_tile_sets(harness, editor) -> void:
 	harness.check_equal(_ground_child_names(map.get_node(TileBrush.GROUND_CONTAINER)), expected_ground,
 			"the hand-added layer is gone, so later tests see the scaffold's own ground layers")
 	editor._set_mode("")
+
+
+# ---------------------------------------------------------------------------
+# The tile picker shows previews three textures wide, not one per row
+# ---------------------------------------------------------------------------
+# A ground texture's tile set is 47-55 tiles (the shipping autotiling blobs), and
+# an OptionButton's popup is a PopupMenu, which lays items out one per row with no
+# column layout of any kind: at the 96px preview box the author could reach a
+# handful of a 47-row stack before it ran off the bottom of the window. The picker
+# is now addons/map_editor/tile_picker.gd — its own PopupPanel holding a
+# GridContainer three cells wide — so the whole texture stands 16 rows tall
+# instead of 47, the popup is capped to what the window has, and the rest of the
+# atlas scrolls INSIDE the popup rather than off the screen.
+
+func _test_tile_picker_grid(harness, editor) -> void:
+	var ui = ui_of(editor)
+	if ui == null:
+		harness.check(false, "the tile picker tests need the editor's UI")
+		return
+	ui.new_map_requested.emit()
+	ui.mode_requested.emit("tile")
+	var picker = ui._tile_option
+	harness.check(not (picker is OptionButton),
+			"the tile picker is no longer a one-per-row dropdown")
+	var grid: GridContainer = picker.get_node_or_null("TilePickerPopup/TilePickerScroll/TilePickerGrid")
+	var scroller: ScrollContainer = picker.get_node_or_null("TilePickerPopup/TilePickerScroll")
+	var popup: PopupPanel = picker.get_node_or_null("TilePickerPopup")
+	harness.check(grid != null and scroller != null and popup != null,
+			"it opens its own PopupPanel holding a GridContainer (4.7.2 PopupMenus have no columns)")
+	if grid == null or scroller == null or popup == null:
+		editor._set_mode("")
+		return
+
+	_select_layer(ui, "tiles/ground/Grass")
+	var items: int = picker.item_count
+	harness.check(items == ui._picker_tiles.size() and items >= 40,
+			"'Grass' offers all %d of its tile set's tiles, which is the density problem" % items)
+	harness.check_equal(grid.columns, TilePicker.PICKER_COLUMNS, "the grid is PICKER_COLUMNS wide")
+	harness.check_equal(grid.columns, 3, "…and that number is three textures per row")
+	harness.check_equal(grid.get_child_count(), items, "one grid cell per offered tile")
+	var previews_ok := true
+	for i in grid.get_child_count():
+		if (grid.get_child(i) as Button).icon == null:
+			previews_ok = false
+	harness.check(previews_ok, "every cell carries its own preview, so a row reads as textures")
+
+	# The layout as the author sees it: three previews across, one row per THREE
+	# tiles. Asserted off the controls' own minimum sizes, which Godot computes
+	# without needing a laid-out frame.
+	var cell_px := float(TilePicker.PICKER_ICON_PX)
+	var gap := float(TilePicker.CELL_GAP)
+	var rows := int(ceil(items / float(TilePicker.PICKER_COLUMNS)))
+	var grid_min: Vector2 = grid.get_combined_minimum_size()
+	harness.check_equal(grid_min.x, cell_px * TilePicker.PICKER_COLUMNS + gap * (TilePicker.PICKER_COLUMNS - 1),
+			"one row is exactly three previews wide")
+	harness.check_equal(grid_min.y, cell_px * rows + gap * (rows - 1),
+			"and %d tiles stand %d rows tall" % [items, rows])
+	harness.check(grid_min.y < cell_px * items,
+			"…a third of the height the one-wide list needed (%d rows, not %d)" % [rows, items])
+
+	# The popup asks for what the window has and scrolls the rest inside itself.
+	picker._open_popup()
+	harness.check(scroller.custom_minimum_size.y > 0.0 \
+			and scroller.custom_minimum_size.y <= TilePicker.POPUP_MAX_HEIGHT,
+			"the popup is capped at POPUP_MAX_HEIGHT instead of asking for every row")
+	harness.check(scroller.custom_minimum_size.y < grid_min.y,
+			"…so a full atlas does not fit in it, which is what makes it scroll")
+	harness.check(grid.size.y > scroller.size.y,
+			"and the grid really is taller than the box it is shown in (%.0f in %.0f)" % [grid.size.y, scroller.size.y])
+
+	# A cell click goes through the engine's own toggle path (BaseButton has no
+	# press() to call headless) and lands on the host as the tile to paint.
+	var picked: Array[int] = []
+	picker.item_selected.connect(func(index: int) -> void: picked.append(index))
+	var cell: Button = grid.get_child(7)
+	cell.set_pressed(true)
+	harness.check_equal(picked.size(), 1, "a grid click reports one picked tile")
+	harness.check_equal(picked[0], 7, "…the cell that was clicked")
+	harness.check_equal(picker.selected, 7, "…and the picker holds it")
+	harness.check_equal(ui.selected_tile(), ui._picker_tiles[7],
+			"…and the host's paint path reads THAT tile out of its own pick list")
+	harness.check(not popup.visible, "…and the popup closes on the pick, back to the map")
+	cell.set_pressed(false)  # clicking the cell that is already lit would unlight it
+	harness.check(cell.button_pressed,
+			"clicking the picked tile again re-lights it: the picker is never left holding nothing")
+	harness.check_equal(picker.selected, 7, "…with the selection untouched")
+	var reported := picked.size()
+	picker.select(3)
+	harness.check_equal(picked.size(), reported,
+			"select() is a state change, not a click — no item_selected, the same 4.7.2 quirk the layer dropdown has")
+	harness.check_equal(_lit_cells(grid), [3], "…and the lit cell follows the selection")
+	harness.check_equal(picker.text, picker.get_item_text(3),
+			"the picker's face keeps reading the picked tile's label, as the dropdown's did")
+
+	# Parity is structural now: one control, both editors. The dock is editor-only
+	# and never instantiated headless, so its half is pinned through its source.
+	harness.check_equal(String(picker.get_script().resource_path),
+			"res://addons/map_editor/tile_picker.gd",
+			"the runtime picker IS the shared control, not a runtime-only copy of it")
+	var dock_source := FileAccess.get_file_as_string("res://addons/map_editor/editor_dock.gd")
+	harness.check(dock_source.contains("res://addons/map_editor/tile_picker.gd"),
+			"and the Godot-editor dock preloads the same control, so the two pickers cannot drift apart")
+	editor._set_mode("")
+
+
+# Which grid cells are lit, as indexes. A picker with the wrong cell lit looks
+# right until a click paints a tile the author never looked at.
+func _lit_cells(grid: GridContainer) -> Array[int]:
+	var lit: Array[int] = []
+	for i in grid.get_child_count():
+		if (grid.get_child(i) as Button).button_pressed:
+			lit.append(i)
+	return lit
 
 
 # Pick a layer in the dropdown by its PATH (the pick list is the map's order, so
@@ -1163,6 +1282,13 @@ func _collect_scroll_containers(node: Node, found: Array[Node]) -> void:
 	for child in node.get_children():
 		if child is ScrollContainer:
 			found.append(child)
+		# A popup is its own Window, not part of a panel: the pinned contract is
+		# that nothing the author relies on in the panels scrolls out of reach. The
+		# tile picker's popup (tile_picker.gd, D21) is a transient window the author
+		# opens on purpose and closes on a pick, and it scrolls its own atlas
+		# overflow — so its subtree is not the thing this check is guarding.
+		if child is Window:
+			continue
 		_collect_scroll_containers(child, found)
 
 

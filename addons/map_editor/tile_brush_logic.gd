@@ -238,8 +238,10 @@ static func block_options_for(cell_size: Vector2i, map_tile_px: int) -> Array[in
 
 # A preview icon for a tile: the atlas region scaled (aspect kept, nearest-
 # neighbor so pixel art stays crisp) to fit icon_px — UP or DOWN, since an
-# 8px ground cell is invisible at native size. The dock uses 96 (4x the old
-# 24px) for easy reading. null when the tile can't be read.
+# 8px ground cell is invisible at native size. Callers pass the size they lay
+# the preview out with: the shared tile picker (tile_picker.gd) asks for its
+# 64px grid cell, which is what fits three of them in a row. null when the tile
+# can't be read.
 static func tile_icon(tile_set: TileSet, source_id: int, atlas_coords: Vector2i, icon_px: int = 96) -> Texture2D:
 	if tile_set == null:
 		return null

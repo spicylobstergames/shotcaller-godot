@@ -13,12 +13,16 @@ extends Control
 # Shape (M6): a ModePanel row of four toggle buttons sits at the TOP-RIGHT of the
 # screen and picks the mode — "Lanes (1)", "Buildings (2)", "Map (3)",
 # "Tiles (4)". The left ToolPanel shows ONLY the active mode's controls, pinned:
-# there is no ScrollContainer anywhere, so no control can ever scroll out of
-# reach. The Undo/Redo row and the log are visible in every mode, and the log is
-# the ONLY vertically scrolling region in the whole editor UI.
+# there is no ScrollContainer anywhere in the panels, so no control can ever
+# scroll out of reach. The Undo/Redo row and the log are visible in every mode,
+# and the log is the ONLY vertically scrolling region in the panels. The one
+# exception is the tile picker's popup (map/editor → addons/map_editor/
+# tile_picker.gd): it is a transient window the author opens on purpose, it
+# closes on a pick, and it scrolls its own atlas overflow (D21).
 #
 # Mouse policy: this node covers the whole screen, so it IGNORES mouse input and
-# only the two panels swallow clicks (the log's scrollbar swallows its own).
+# only the two panels swallow clicks (the log's scrollbar swallows its own, and
+# so does the tile picker's popup while it is open).
 # A click that lands on a panel never reaches map_editor.gd's _unhandled_input,
 # which is how the map tools stay click-accurate next to the tool panel, and the
 # mouse wheel over a panel scrolls the log instead of zooming the camera.
@@ -27,10 +31,10 @@ extends Control
 const MapStore = preload("res://map/editor/map_store.gd")
 const BuildingLogic = preload("res://addons/map_editor/building_logic.gd")
 const TileBrush = preload("res://addons/map_editor/tile_brush_logic.gd")
+const TilePicker = preload("res://addons/map_editor/tile_picker.gd")
 
 const PANEL_WIDTH := 300.0
 const LOG_LINES := 80
-const TILE_ICON_PX := 96
 
 # The mode vocabulary is SHARED with the host: map_editor.gd keys its own
 # `mode` variable with exactly these names (plus "" for no tool), reads MODE_KEYS
@@ -97,7 +101,7 @@ var _team_option: OptionButton
 var _layer_option: OptionButton
 var _move_up_button: Button
 var _move_down_button: Button
-var _tile_option: OptionButton
+var _tile_option: TilePicker
 var _block_option: OptionButton
 var _mirror_toggle: Button
 var _log: RichTextLabel
@@ -347,9 +351,10 @@ func _fill_tile_tools(box: VBoxContainer) -> void:
 			+ "(largest) keeps the whole 64px tile painted; smaller sizes paint detail.")
 	box.add_child(_block_option)
 
-	_tile_option = OptionButton.new()
+	_tile_option = TilePicker.new()
 	_tile_option.tooltip_text = ("Tile to paint — (source, atlas) pairs of the layer's TileSet. "
-			+ "For walls, the source picks the team (0 = blue).")
+			+ "For walls, the source picks the team (0 = blue). Click opens the picker: "
+			+ "a preview grid three tiles wide, so a whole texture shows at once.")
 	box.add_child(_tile_option)
 	_update_layer_move_buttons()
 
@@ -619,11 +624,11 @@ func refresh_tile_picker() -> void:
 		return
 	_tile_option.disabled = false
 	for tile in _picker_tiles:
-		_tile_option.add_item("s%d %s" % [tile.source_id, tile.atlas_coords])
-		var icon: Texture2D = TileBrush.tile_icon(layer.tile_set, tile.source_id, tile.atlas_coords,
-				TILE_ICON_PX)
-		if icon != null:
-			_tile_option.get_popup().set_item_icon(_tile_option.item_count - 1, icon)
+		# The preview belongs to the grid cell, so it rides in with the label:
+		# one add per tile, and the picker keeps the two index-aligned.
+		_tile_option.add_item("s%d %s" % [tile.source_id, tile.atlas_coords],
+				TileBrush.tile_icon(layer.tile_set, tile.source_id, tile.atlas_coords,
+						TilePicker.PICKER_ICON_PX))
 	var tile_selection := 0
 	if not keep_tile.is_empty():
 		for i in _picker_tiles.size():

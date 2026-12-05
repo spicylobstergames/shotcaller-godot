@@ -93,7 +93,22 @@ STEP_TIMEOUT="${STEP_TIMEOUT:-180}"
 #        DIFFERENT ones (the mapping reads the SAVED TileSet's resource_name and its
 #        texture's res:// path — a whole shared TileSet coming back would mean the
 #        mapping was lost in the save).
-EXPECTED_UNIT_TESTS="${EXPECTED_UNIT_TESTS:-1152}"
+# 1152 -> 1178 for the tile picker becoming a preview GRID three textures wide
+# (DECISIONS.md D21):
+#   +25  test_map_editor_tools.gd: the picker is no longer an OptionButton (whose
+#        PopupMenu is one-item-per-row with no column layout at all in 4.7.2) but a
+#        PopupPanel holding a GridContainer THREE cells wide; the grid is exactly
+#        3 previews across and 47 tiles stand 16 rows tall instead of 47; the popup
+#        is capped to POPUP_MAX_HEIGHT and the grid is taller than the box it is
+#        shown in, so a whole atlas scrolls INSIDE the popup rather than off the
+#        bottom of the screen; a cell click reaches the host as ui.selected_tile()
+#        through the engine's own toggle path (BaseButton has no press() to call
+#        headless), the popup closes on the pick, clicking the already-lit cell
+#        re-lights it instead of leaving the picker holding nothing, select() still
+#        emits nothing (the same quirk both hosts rebuild their pick lists on), and
+#        both editors are pinned to the ONE shared control rather than two copies.
+#   +1   the empty picker says "no tiles" on its own face, not only inside its popup.
+EXPECTED_UNIT_TESTS="${EXPECTED_UNIT_TESTS:-1178}"
 
 # Godot binary: argument > GODOT env var > "godot" on PATH.
 GODOT="${1:-${GODOT:-godot}}"

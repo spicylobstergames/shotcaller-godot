@@ -17,7 +17,9 @@ extends Control
 #
 # It is the Godot-editor twin of the runtime editor's tool panel
 # (map/editor/editor_ui.gd): same tools, same pickers, same wording, so an
-# author who learns one learns both. The dock owns no decision logic on purpose
+# author who learns one learns both. The tile picker is the SAME control in
+# both (tile_picker.gd, in this folder), so "same picker" is structural rather
+# than a convention to keep up. The dock owns no decision logic on purpose
 # — the reorder in particular is the plugin's job, because only an EditorPlugin
 # has EditorUndoRedoManager and a reorder is one undo action.
 # =============================================================================
@@ -35,6 +37,7 @@ const Scaffold := preload("res://addons/map_editor/map_scaffold.gd")
 const Validator := preload("res://addons/map_editor/map_validator.gd")
 const BuildingLogic := preload("res://addons/map_editor/building_logic.gd")
 const TileBrush := preload("res://addons/map_editor/tile_brush_logic.gd")
+const TilePicker := preload("res://addons/map_editor/tile_picker.gd")
 
 var _log: RichTextLabel
 var _save_dialog: FileDialog
@@ -46,7 +49,7 @@ var _tile_mode_button: Button
 var _layer_option: OptionButton
 var _move_up_button: Button
 var _move_down_button: Button
-var _tile_option: OptionButton
+var _tile_option: TilePicker
 var _block_option: OptionButton
 var _block_values: Array[int] = []
 # TileBrush.paintable_layers() of the currently edited scene, in the map's own
@@ -196,8 +199,10 @@ func _ready() -> void:
 	_block_option.tooltip_text = "How many cells one click covers. The full-tile size (largest) keeps the whole 64px tile painted; smaller sizes paint detail."
 	box.add_child(_block_option)
 
-	_tile_option = OptionButton.new()
-	_tile_option.tooltip_text = "Tile to paint — (source, atlas) pairs of the selected layer's TileSet. For walls, the source picks the team (0 = blue)."
+	_tile_option = TilePicker.new()
+	_tile_option.tooltip_text = ("Tile to paint — (source, atlas) pairs of the selected layer's TileSet. "
+			+ "For walls, the source picks the team (0 = blue). Click opens the picker: a preview "
+			+ "grid three tiles wide, so a whole texture shows at once.")
 	box.add_child(_tile_option)
 	refresh_tile_picker()
 
@@ -402,7 +407,7 @@ func refresh_tile_picker() -> void:
 			_block_option.add_item("%dx%d" % [n, n])
 	_block_option.select(_block_values.size() - 1)  # default: the full tile
 
-	# Tiles, with a preview icon per entry.
+	# Tiles, one grid cell per tile with its preview icon.
 	_tile_option.clear()
 	var tiles := TileBrush.list_layer_tiles(map_root, layer, selected_layer_kind())
 	if tiles.is_empty():
@@ -411,13 +416,11 @@ func refresh_tile_picker() -> void:
 		return
 	_tile_option.disabled = false
 	for tile in tiles:
-		var icon: Texture2D = TileBrush.tile_icon(layer.tile_set, tile.source_id, tile.atlas_coords)
-		# OptionButton.add_item takes an int id here (not an icon); icons are
-		# set on the underlying popup per item index.
-		var index: int = _tile_option.item_count
-		_tile_option.add_item("s%d %s" % [tile.source_id, tile.atlas_coords])
-		if icon != null:
-			_tile_option.get_popup().set_item_icon(index, icon)
+		# The preview belongs to the grid cell, so it rides in with the label:
+		# one add per tile, and the picker keeps the two index-aligned.
+		_tile_option.add_item("s%d %s" % [tile.source_id, tile.atlas_coords],
+				TileBrush.tile_icon(layer.tile_set, tile.source_id, tile.atlas_coords,
+						TilePicker.PICKER_ICON_PX))
 	_tile_option.select(0)  # selected defaults to -1 until told otherwise
 
 
