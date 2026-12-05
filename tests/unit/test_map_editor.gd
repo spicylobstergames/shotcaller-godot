@@ -12,7 +12,11 @@ extends RefCounted
 # The validator must accept the shipping maps (one-lane, three-lane) with zero
 # errors, accept the scaffold with zero errors (including a save/load
 # roundtrip through ResourceSaver), and catch each contract break it claims
-# to catch.
+# to catch. The scaffold's buildings must also carry their TEAM COLOR (the
+# animation swap on sprites/body that this project uses — Unit.set_anim), and
+# the roundtrip pins that sprite overrides INSIDE a building instance do not
+# survive PackedScene.pack(), which is why the editor re-derives colors from
+# each building's saved `team` (map/editor/map_editor.gd).
 # =============================================================================
 
 const Scaffold = preload("res://addons/map_editor/map_scaffold.gd")
@@ -26,6 +30,8 @@ func run(harness) -> void:
 	_test_plugin_scripts_parse(harness)
 	_test_scaffold_passes_validation(harness)
 	_test_scaffold_structure(harness)
+	_test_scaffold_ground_layers(harness)
+	_test_scaffold_team_colors(harness)
 	_test_write_and_reload_roundtrip(harness)
 	_test_existing_maps_pass(harness)
 	_test_error_detection(harness)
@@ -124,6 +130,121 @@ func _test_scaffold_structure(harness) -> void:
 	map.free()
 
 
+# ---------------------------------------------------------------------------
+# A new map's buildings carry their team COLOR, not just their team metadata.
+# Every building scene ships the blue "default" animation and the recolor
+# normally happens at runtime (Unit.setup_team -> set_anim), so a scaffold that
+# only sets `team` walks into the editor all blue — red castle included. The
+# expectations below are the shipping maps' own convention (checked against
+# one_lane_map.tscn at the end of this test), not an invention: red structures
+# animate "red", neutrals "neutral", blue stays "default".
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Ground layers: a new map starts with ONE layer per ground texture, named and
+# ordered like the shipping maps' tiles/ground, all sharing the shipping maps'
+# one ground TileSet. The split is about DRAW ORDER and authoring
+# organization — which layer a stroke lands on and what covers what — not about
+# restricting which tiles a layer may paint. Terrain autotiling only works
+# inside one layer, which is why the mixed "Ground" layer stays first.
+# ---------------------------------------------------------------------------
+
+func _test_scaffold_ground_layers(harness) -> void:
+	var map: Node = Scaffold.new().build_map()
+	var ground: Node = map.get_node("tiles/ground")
+
+	harness.check_equal(ground.get_child_count(), Scaffold.GROUND_LAYERS.size(),
+			"tiles/ground holds one TileMapLayer per ground texture, not a single 'Ground'")
+	for i in Scaffold.GROUND_LAYERS.size():
+		var wanted: String = Scaffold.GROUND_LAYERS[i]
+		var child: Node = ground.get_child(i)
+		harness.check_equal(child.name, wanted, "ground layer %d is named '%s' as the shipping maps name it" % [i, wanted])
+		harness.check(child is TileMapLayer, "ground layer '%s' is a TileMapLayer" % wanted)
+		harness.check(child.get_used_cells().is_empty(), "ground layer '%s' starts empty (user paints from scratch)" % wanted)
+		if child is TileMapLayer:
+			harness.check((child as TileMapLayer).tile_set != null, "ground layer '%s' has a tile_set" % wanted)
+
+	# One shared TileSet, per layer: a new map paints with the shipping maps'
+	# tiles instead of inventing a palette per layer, and every layer can place
+	# any ground tile.
+	var base_set = (map.get_node("tiles/ground/Ground") as TileMapLayer).tile_set
+	var shared := true
+	for wanted in Scaffold.GROUND_LAYERS:
+		var layer := map.get_node("tiles/ground/" + wanted) as TileMapLayer
+		shared = shared and layer.tile_set == base_set
+	harness.check(shared, "every ground layer paints with the same ground TileSet")
+	harness.check(base_set != null and base_set.get_source_count() > 1,
+			"that TileSet is the shipping maps' multi-atlas ground TileSet, not a per-layer stub")
+
+	# Water is translucent in every shipping map (modulate alpha ~0.5), which is
+	# how the authoring convention lets water read as water over the ground under
+	# it; the scaffold keeps that convention.
+	var water := map.get_node("tiles/ground/Water") as TileMapLayer
+	harness.check(water != null and water.modulate.a < 1.0,
+			"the scaffold's Water layer is translucent, like the shipping maps' Water layer")
+
+	# A new map's ground layers are the shipping map's ground layers: same names,
+	# same starting order, so nobody has to rebuild the structure to match.
+	var shipped: Node = OneLaneMap.instantiate()
+	harness.check_equal(_ground_names(map), _ground_names(shipped),
+			"a scaffolded map's tiles/ground matches one_lane_map.tscn's names and order")
+	shipped.free()
+	map.free()
+
+
+func _ground_names(map: Node) -> Array[String]:
+	var names: Array[String] = []
+	for child in map.get_node("tiles/ground").get_children():
+		names.append(child.name)
+	return names
+
+
+func _test_scaffold_team_colors(harness) -> void:
+	var expectations := {
+		"buildings/blue/castle": "default",
+		"buildings/blue/barrack": "default",
+		"buildings/blue/tower": "default",
+		"buildings/blue/blacksmith": "neutral",
+		"buildings/blue/camp": "neutral",
+		"buildings/red/castle": "red",
+		"buildings/red/barrack": "red",
+		"buildings/red/tower": "red",
+		"buildings/red/blacksmith": "neutral",
+		"buildings/red/camp": "neutral",
+	}
+	var map: Node = Scaffold.new().build_map()
+	var wrong := PackedStringArray()
+	var no_frames := PackedStringArray()
+	for building_path in expectations:
+		var wanted: String = expectations[building_path]
+		var sprite := map.get_node_or_null(building_path + "/sprites/body") as AnimatedSprite2D
+		if sprite == null:
+			no_frames.append("%s/sprites/body missing" % building_path)
+			continue
+		if sprite.sprite_frames == null or not sprite.sprite_frames.has_animation(wanted):
+			no_frames.append("%s has no '%s' frames" % [building_path, wanted])
+		elif sprite.animation != wanted:
+			wrong.append("%s='%s' want '%s'" % [building_path, sprite.animation, wanted])
+	harness.check_equal(wrong.size(), 0,
+			"scaffold buildings show their team color%s" % _list(wrong))
+	# A color that the sprite has no frames for is not a color: AnimatedSprite2D
+	# ignores an unknown animation name, which would put the building back to
+	# whatever it shipped.
+	harness.check_equal(no_frames.size(), 0,
+			"every scaffold team color is a real animation in its SpriteFrames%s"
+			% _list(no_frames))
+	map.free()
+
+	var shipping: Node = (OneLaneMap as PackedScene).instantiate()
+	harness.check_equal(_body_animation(shipping, "buildings/red/castle"), "red",
+			"shipping one_lane_map stores its red castle as 'red'")
+	harness.check_equal(_body_animation(shipping, "buildings/blue/castle"), "default",
+			"shipping one_lane_map stores its blue castle as 'default'")
+	harness.check_equal(_body_animation(shipping, "buildings/blue/blacksmith"), "neutral",
+			"shipping one_lane_map stores its neutrals as 'neutral'")
+	shipping.free()
+
+
 func _test_write_and_reload_roundtrip(harness) -> void:
 	var path := "user://map_editor_roundtrip.tscn"
 	var err: int = Scaffold.new().write_map(path)
@@ -147,6 +268,21 @@ func _test_write_and_reload_roundtrip(harness) -> void:
 			var closest: Node = reloaded.get_node_or_null("buildings/blue/blacksmith/closest_tree")
 			harness.check(closest != null and closest.get_owner() == reloaded,
 					"reloaded closest_tree stays owned by the map scene (editable addition)")
+			# Color is NOT a saved sprite override on this path. PackedScene.pack()
+			# writes overrides only for nodes the packed root OWNS, and a building
+			# instance's sprites belong to the instance, so the scaffold's red
+			# sprites do not round-trip (measured on 4.7.2: animation, visible and
+			# z_index on a grandchild are all dropped; only the instance ROOT's
+			# position/team/subtype survive). The durable color source is `team` on
+			# the instance root, which the editor and the game re-derive sprites
+			# from (map_editor.gd _sync_building_team_visuals, Unit.setup_team).
+			# Pinned as 'default' so a Godot change that DOES persist sprite
+			# overrides shows up here instead of silently diverging.
+			var red_castle: Node = reloaded.get_node("buildings/red/castle")
+			harness.check_equal(red_castle.get("team"), "red",
+					"reloaded red castle keeps team 'red' (the durable color source)")
+			harness.check_equal(_body_animation(reloaded, "buildings/red/castle"), "default",
+					"instance-internal sprite overrides do not survive pack()")
 			reloaded.free()
 		else:
 			harness.check(false, "reloaded scaffold scene could be loaded")
@@ -247,6 +383,31 @@ func _test_contract_gaps(harness) -> void:
 	harness.check(_has_problem(v.validate(stray), "error", "unexpected child"),
 			"stray node under 'buildings' is an error (setup_buildings error spam)")
 	stray.free()
+
+	# The editors offer tiles/ground's TileMapLayer children as the paint-target
+	# list, in tree order. A node in there that is not a TileMapLayer would show
+	# up as a layer the tool then refuses to paint, so it is a contract break,
+	# not decoration. (TileBrush.paintable_layers skips it; the validator says why.)
+	var stray_ground: Node = Scaffold.new().build_map()
+	var decor := Node2D.new()
+	decor.name = "Decor"
+	stray_ground.get_node("tiles/ground").add_child(decor)
+	harness.check(_has_problem(v.validate(stray_ground), "error", "must be a TileMapLayer"),
+			"a non-TileMapLayer inside tiles/ground is an error (it would appear as an unpaintable layer)")
+	stray_ground.free()
+
+	# The per-texture ground layers themselves are legal in any number and any
+	# order — the reorder is the author's — so a renamed/reordered set must still
+	# validate clean, as long as the base 'Ground' layer survives.
+	var reordered: Node = Scaffold.new().build_map()
+	var ground_container: Node = reordered.get_node("tiles/ground")
+	ground_container.move_child(ground_container.get_node("Water"), 1)
+	ground_container.get_node("Grass").name = "Grass_Wet"
+	var reordered_problems: Array = v.validate(reordered)
+	harness.check(_errors(reordered_problems).is_empty(),
+			"a reordered/renamed tiles/ground still validates (%s)" % _describe(reordered_problems))
+	harness.check_equal(_ground_names(reordered)[1], "Water", "the reorder is visible in the tree the map saves")
+	reordered.free()
 
 	# Duplicate building names silently shadow each other via get_node. The
 	# Node API cannot create them (add_child and the name setter both
@@ -365,3 +526,19 @@ func _describe(problems: Array) -> String:
 	for problem in problems:
 		parts.append("[%s] %s" % [problem.level, problem.message])
 	return " — " + "; ".join(PackedStringArray(parts))
+
+
+func _list(items: PackedStringArray) -> String:
+	if items.is_empty():
+		return ""
+	return " — " + ", ".join(items)
+
+
+# The animation a building's main sprite is showing — in this project the team
+# color IS an animation swap on sprites/body (Unit.set_anim, and the animation
+# overrides the shipping maps store on their building instances).
+func _body_animation(map: Node, building_path: String) -> String:
+	var sprite := map.get_node_or_null(building_path + "/sprites/body") as AnimatedSprite2D
+	if sprite == null:
+		return "<missing sprite>"
+	return sprite.animation

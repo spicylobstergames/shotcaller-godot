@@ -117,8 +117,8 @@ func _test_roundtrip(harness) -> void:
 	BuildingLogic.apply_building_meta(church, "church", "blue", "mid")
 	blue.add_child(church)
 
-	var walls: TileMapLayer = TileBrush.layer_for_brush(map, "walls")
-	var tiles: Array[Dictionary] = TileBrush.list_layer_tiles(walls)
+	var walls: TileMapLayer = TileBrush.layer_for_path(map, TileBrush.CONTRACT_LAYERS["walls"])
+	var tiles: Array[Dictionary] = TileBrush.list_layer_tiles(map, walls, "walls")
 	harness.check(not tiles.is_empty(), "the walls layer offers paintable tiles")
 	var source_id := -1
 	var atlas := Vector2i(-1, -1)
@@ -126,6 +126,14 @@ func _test_roundtrip(harness) -> void:
 		source_id = tiles[0].source_id
 		atlas = tiles[0].atlas_coords
 		walls.set_cell(_WALLS_CELL, source_id, atlas, 0)
+
+	# An author's reorder (the editors' Move layer up / Move down): the tree order
+	# of tiles/ground IS the map's draw order, and it has to survive the save or
+	# an arrangement is lost the moment the map is reloaded.
+	harness.check(TileBrush.move_layer(map, "tiles/ground/Water", -1),
+			"a ground layer can be reordered before saving")
+	var reordered := _layer_names(map)
+	harness.check_equal(reordered[6], "Water", "Water moved up one slot in the saved order")
 
 	harness.check_equal(MapStore.save_map(map, _TMP), OK, "save_map writes the map")
 	harness.check(FileAccess.file_exists(MapStore.path_for(_TMP)),
@@ -167,10 +175,53 @@ func _test_roundtrip(harness) -> void:
 		harness.check_equal(layer.get_cell_atlas_coords(_WALLS_CELL), atlas,
 				"the painted walls cell keeps its atlas coords")
 
+	var reloaded_layers := _layer_names(reloaded)
+	harness.check_equal(reloaded_layers, reordered,
+			"the reordered ground layers keep their order through save/load (PackedScene saves the tree order, which IS the draw order)")
+	harness.check_equal(reloaded_layers[reloaded_layers.size() - 2], "Walls",
+			"the walls contract layer still follows every ground layer in the reloaded map")
+	harness.check_equal(reloaded_layers[reloaded_layers.size() - 1], "Trees",
+			"and trees is still last")
+
+	# Each ground layer must STILL answer to exactly ONE tile set after the roundtrip
+	# (DECISIONS.md D20). The mapping reads the atlas source's `resource_name` and its
+	# texture's res:// path out of the SAVED TileSet, so a save that dropped either —
+	# or a PackedScene that renumbered the sources — would show up here as a layer
+	# listing nothing, or as a layer listing the whole shared TileSet again.
+	var off_rule := 0
+	var own_ids: Array[int] = []
+	for entry in TileBrush.paintable_layers(reloaded):
+		if String(entry["kind"]) != "ground":
+			continue
+		var ground_layer := TileBrush.layer_for_path(reloaded, String(entry["path"]))
+		var ground_tiles: Array[Dictionary] = \
+				TileBrush.list_layer_tiles(reloaded, ground_layer, "ground")
+		var distinct: Array[int] = []
+		for tile in ground_tiles:
+			var tile_source := int(tile["source_id"])
+			if not distinct.has(tile_source):
+				distinct.append(tile_source)
+		if distinct.size() != 1:
+			off_rule += 1
+		elif not own_ids.has(distinct[0]):
+			own_ids.append(distinct[0])
+	harness.check_equal(off_rule, 0,
+			"every reloaded ground layer lists EXACTLY ONE tile set — the one it is named after")
+	harness.check_equal(own_ids.size(), Scaffold.GROUND_LAYERS.size(),
+			"…and the eight reloaded layers answer to eight DIFFERENT tile sets, read back out of the saved TileSet")
+
 	var after: Array = Validator.new().validate(reloaded)
 	harness.check(_errors(after).is_empty(),
 			"the reloaded edited map still validates (%s)" % _describe(after))
 	reloaded.free()
+
+
+# The map's paintable layer names, in the map's own draw order.
+func _layer_names(map: Node) -> Array[String]:
+	var names: Array[String] = []
+	for entry in TileBrush.paintable_layers(map):
+		names.append(String(entry["name"]))
+	return names
 
 
 # ---------------------------------------------------------------------------

@@ -5,14 +5,23 @@ extends Node2D
 # =============================================================================
 # A scene, not an EditorPlugin: opened from the main menu, it authors maps with
 # the dock's three authoring tools (lanes, buildings, tiles — tiles with an
-# opt-out "Mirror paint" toggle, M5) plus a Move tool for repositioning
-# already-placed buildings and lane points, and they share the dock's
-# editor-free logic (lane_logic / building_logic / tile_brush_logic /
-# map_scaffold / map_validator, all RefCounted). What the dock gets from the
-# editor — UndoRedo, a canvas, a selection, click→world math — is rebuilt here:
-# undo_redo := UndoRedo.new(), its own Camera2D, an explicit "current tool mode"
-# instead of EditorInterface selection, and get_viewport().get_canvas_transform()
-# instead of the editor-only get_global_canvas_transform() (identity at runtime).
+# opt-out "Mirror paint" toggle, M5). M6 put mode choice in the editor's
+# top-right mode panel — Lanes (1), Buildings (2), Map (3), Tiles (4), keys 1-4
+# select them and Escape or a re-press exits — and folded repositioning INTO the
+# two authoring modes instead of a separate Move tool: in Lanes mode a
+# right-press grabs and drags a lane point, in Buildings mode a right-press
+# grabs and drags a building, each drag one undo action. Tiles keeps its own
+# left-paint / right-erase contract, and paints whichever TileMapLayer the Tiles
+# panel selects from a list that mirrors the map's own draw order — a new map
+# scaffolds one ground layer per texture, and Move layer up/down reorders one
+# (also one undo action, and saved with the map because PackedScene saves the
+# tree order). The tools share the dock's editor-free logic (lane_logic /
+# building_logic / tile_brush_logic / map_scaffold / map_validator, all
+# RefCounted). What the dock gets from the editor — UndoRedo, a canvas, a
+# selection, click→world math — is rebuilt here: undo_redo := UndoRedo.new(),
+# its own Camera2D, an explicit "current tool mode" instead of EditorInterface
+# selection, and get_viewport().get_canvas_transform() instead of the editor-only
+# get_global_canvas_transform() (identity at runtime).
 #
 # Godot 4.7 note: UndoRedo (the runtime class) takes a Callable —
 # add_do_method(node.method.bind(args)) — the (object, "method", args) form the
@@ -35,8 +44,10 @@ const LaneOverlay = preload("res://map/editor/lane_overlay.gd")
 const GAME_SCENE := "res://game.tscn"
 const DEFAULT_LANE_COLOR := Color(1, 1, 1, 0.196078)
 const FALLBACK_MAP_SIZE := Vector2(1056, 1056)
-# How close a Move-tool click must land on a lane point or building, in
-# VIEWPORT pixels so the pick radius stays stable at any zoom level.
+# How close a right-press must land on a lane point, or on the SELECTION
+# FOOTPRINT of a building (see _buildings_pick), to grab it. Measured in
+# VIEWPORT pixels so the pick reach stays stable at any zoom level; a
+# building's footprint is scaled into viewport space by the same factor.
 const MOVE_PICK_RADIUS := 48.0
 
 # Typed on purpose: the tool getters (ui.selected_tile(), lane_overlay.lane) are
@@ -48,11 +59,14 @@ const MOVE_PICK_RADIUS := 48.0
 
 var map_root: Node2D = null
 var undo_redo := UndoRedo.new()
-var mode := ""  # "", "lane", "building", "tile", "move"
+var mode := ""  # "", "lane", "building", "map", "tile"  ("map" is UI-only)
 var _stroke: Dictionary = {}  # {"layer": TileMapLayer, "erase": bool, "undo": {}}
-# The active drag of the Move tool: {"kind": "lane"|"building", "node",
-# "index": int (lane points), "orig": Vector2 (the node-local start position)}.
+# The active right-press drag of the current tool mode: {"kind": "lane"|
+# "building", "node", "index": int (lane points), "orig": Vector2 (the node-local
+# start position), "grab_offset": Vector2 (buildings only: orig minus the press
+# point, so a footprint grab does not jump the origin under the cursor).
 # One drag is exactly one undo action; no motion = no history entry.
+# Lanes mode drags lane points only, Buildings mode buildings only.
 var _drag: Dictionary = {}
 
 # Editor-only visibility bookkeeping: hidden flags are serialized into the
@@ -63,6 +77,9 @@ var _editor_hidden: Array = []  # [{"node": Node, "visible": bool}]
 
 func _ready() -> void:
 	_connect_ui()
+	# M6 boot state: Map mode, so the file controls are what the author sees
+	# first (New map / Open). A tool mode is opt-in from the mode panel or keys.
+	_set_mode("map")
 	camera.make_current()
 	ui.set_map_root(null)
 	ui.log_line("New map or Open a saved map.")
@@ -76,14 +93,14 @@ func _connect_ui() -> void:
 	ui.validate_requested.connect(_on_validate)
 	ui.play_requested.connect(_on_play)
 	ui.exit_requested.connect(_on_exit)
-	ui.lane_mode_requested.connect(func(active: bool) -> void: _set_mode("lane" if active else ""))
-	ui.building_mode_requested.connect(func(active: bool) -> void: _set_mode("building" if active else ""))
-	ui.tile_mode_requested.connect(func(active: bool) -> void: _set_mode("tile" if active else ""))
-	ui.move_mode_requested.connect(func(active: bool) -> void: _set_mode("move" if active else ""))
+	# ONE mode signal for all four modes (M6): the mode name, or "" to deselect.
+	ui.mode_requested.connect(_set_mode)
 	ui.new_lane_requested.connect(_on_new_lane)
 	ui.lane_selected.connect(_sync_overlay)
 	ui.undo_requested.connect(undo)
 	ui.redo_requested.connect(redo)
+	# Reorder the selected ground layer in the map's draw order (-1 up, +1 down).
+	ui.layer_move_requested.connect(_on_layer_move)
 
 
 # ---------------------------------------------------------------------------
@@ -96,7 +113,10 @@ func _install_map(map: Node2D, display_name := "untitled") -> void:
 	if map == null:
 		return
 	_commit_pending()
-	_set_mode("")
+	# M6: an active TOOL mode drops on map install (the thing it was editing is
+	# gone), but the UI-only Map mode stays lit so Open/Save/New remain visible.
+	if mode in ["lane", "building", "tile"]:
+		_set_mode("")
 
 	var old := map_root
 	if old != null and is_instance_valid(old):
@@ -109,6 +129,8 @@ func _install_map(map: Node2D, display_name := "untitled") -> void:
 	# layer.get_owner() as BaseMap, and save-time packing serializes only owned
 	# nodes. (A loaded .tscn already owns its subtree; a fresh scaffold does not.)
 	MapStore.own_tree(map, map)
+	_sync_building_selection(map)
+	_sync_building_team_visuals(map)
 	_hide_for_editing(map)
 	undo_redo.clear_history()
 
@@ -311,17 +333,32 @@ func _unhandled_input(event: InputEvent) -> void:
 			redo()
 			get_viewport().set_input_as_handled()
 			return
+		# M6 mode shortcuts. The guards are here so the behavior is deterministic
+		# even though a focused Control normally eats its keys before they get
+		# to _unhandled_input: the map NAME field must accept typed digits, and
+		# only a bare main-row 1-4 selects a mode (no numpad, no modifiers).
+		# Re-pressing the key of the active mode deselects to no tool.
+		var focused := get_viewport().gui_get_focus_owner()
+		if not (focused is LineEdit) and not event.ctrl_pressed \
+				and not event.alt_pressed and not event.meta_pressed \
+				and EditorUI.MODE_KEYS.has(event.keycode):
+			var target: String = EditorUI.MODE_KEYS[event.keycode]
+			_set_mode("" if target == mode else target)
+			get_viewport().set_input_as_handled()
+			return
 
 	if mode == "" or map_root == null:
 		return
 	if mode == "lane":
 		_handle_lane_input(event)
+		_handle_drag_input(event, "lane")
 	elif mode == "building":
 		_handle_building_input(event)
+		_handle_drag_input(event, "building")
 	elif mode == "tile":
 		_handle_tile_input(event)
-	elif mode == "move":
-		_handle_move_input(event)
+	# "map" mode routes NO canvas clicks: its file buttons act through the panel
+	# signals, so the canvas stays inert while Map mode is lit.
 
 
 func _set_mode(new_mode: String) -> void:
@@ -336,6 +373,7 @@ func _set_mode(new_mode: String) -> void:
 		ui.set_mode_active(mode, true)
 	if mode == "tile":
 		ui.refresh_tile_picker()
+		_log_tile_palette()
 	# The overlay only mirrors the lane tool; entering lane mode makes it follow
 	# the dropdown at once, leaving it hides it again.
 	_sync_overlay(ui.selected_lane_name())
@@ -357,6 +395,32 @@ func _refresh_after_change() -> void:
 	ui.refresh_lanes()
 	ui.refresh_tile_picker()
 	_sync_overlay(ui.selected_lane_name())
+
+
+# Say what Tiles mode is about to paint with. A layer paints the ONE tile set it is
+# named after, so entering the mode is the moment an author needs to know which set
+# the selected layer answers to — the picker is now one texture's tiles, not the
+# whole TileSet's. The two contract layers are the exception and say why: gameplay
+# reads them by name, and Walls needs BOTH of its team sources to paint both teams.
+# An empty palette is left to editor_ui's own note, which names the tile sets to
+# rename the layer to.
+func _log_tile_palette() -> void:
+	if map_root == null:
+		return
+	var path := ui.selected_layer_path()
+	var layer := TileBrush.layer_for_path(map_root, path)
+	if layer == null:
+		return  # the picker already reads "no layers"
+	var palette: Dictionary = TileBrush.layer_palette(map_root, layer, ui.selected_layer_kind())
+	if palette.is_empty():
+		ui.log_line(("Tiles mode: '%s' paints its whole TileSet (%s) — gameplay reads this layer by "
+				+ "name, so every tile set in it stays paintable.") % [path,
+						", ".join(TileBrush.tile_set_names(layer.tile_set))])
+		return
+	if int(palette["source_id"]) < 0:
+		return
+	ui.log_line(("Tiles mode: '%s' paints only the tile set it is named after — '%s' (%d tiles).") % [
+			path, String(palette["name"]), int(palette["tiles"])])
 
 
 func _sync_overlay(lane_name: String) -> void:
@@ -505,6 +569,10 @@ func _place_building(viewport_pos: Vector2) -> void:
 	undo_redo.add_undo_method(team_node.remove_child.bind(building))
 	undo_redo.add_undo_method(building.queue_free)
 	undo_redo.commit_action()
+	# A freshly placed building has to be grabbable by the same footprint rules
+	# as the pre-placed ones (its selection data arrives with the scene, not
+	# with a spawn call).
+	_sync_one_building_selection(building)
 	# Consistent with _hide_for_editing so save-time restore finds it.
 	_hide_node(building.get_node_or_null("hud"))
 
@@ -548,41 +616,109 @@ func _handle_tile_input(event: InputEvent) -> void:
 
 
 # ---------------------------------------------------------------------------
-# Move tool (drag buildings and lane points; one undo action per drag)
+# Layer order: a ground layer's slot among tiles/ground's children IS the map's
+# draw order (Godot draws a container's children in tree order), so Move layer
+# up/down is a draw-order edit — and PackedScene saves that tree order, which is
+# how an author's arrangement survives save/load through map_store.gd. Walls and
+# Trees are never offered: gameplay reads them by name (base_map.gd @onready,
+# navigation.gd jump points) and their relative order is part of the map's look.
 # ---------------------------------------------------------------------------
 
-func _handle_move_input(event: InputEvent) -> void:
+# TileBrush decides WHETHER a move is legal and WHERE the layer lands
+# (layer_move_target is the same computation move_layer acts on); the move itself
+# is performed by the action's do Callable, because the runtime UndoRedo executes
+# its do Callables at commit_action() — the same reason a stroke applies its own
+# ops. Performing it here too would move the layer twice. The pair is exactly
+# reversible: do = move to the neighbour's index, undo = move back to the index
+# the layer had before.
+#
+# INDICES are exact here because nothing in this editor changes tiles/ground's
+# CHILDREN — it paints cells and reorders layers, never adds or removes a layer —
+# so the only way to disturb the recorded slot is to undo actions out of order.
+# (The Godot dock has the same recipe and the same caveat; there a hand edit in the
+# Scene tree dock between a move and its Ctrl+Z lands the layer on whatever slot the
+# recorded number points at now, and Godot clamps an out-of-range index silently —
+# probe: move_child(A, 3) among 3 children appends with no error.)
+func _on_layer_move(delta: int) -> void:
+	_commit_pending()
+	if map_root == null:
+		ui.log_line("REFUSED: no map to reorder.")
+		return
+	var path := ui.selected_layer_path()
+	var target := TileBrush.layer_move_target(map_root, path, delta)
+	if target < 0:
+		ui.log_line(("REFUSED: '%s' cannot move %s — only the tiles/ground layers reorder, "
+				+ "and only when they are not already at that end.") % [
+						path if path != "" else "no layer", "up" if delta < 0 else "down"])
+		return
+	var layer := TileBrush.layer_for_path(map_root, path)
+	var container := layer.get_parent()
+	var original := layer.get_index()  # BEFORE the move: this is what undo restores
+	undo_redo.create_action("Move layer up" if delta < 0 else "Move layer down")
+	undo_redo.add_do_method(container.move_child.bind(layer, target))
+	undo_redo.add_undo_method(container.move_child.bind(layer, original))
+	undo_redo.commit_action()  # executes the do Callable: the move happens here
+	ui.log_line("%s: tiles/ground slot %d -> %d" % [layer.name, original, layer.get_index()])
+	# Re-reads the pick list so the dropdown shows the new order and the Move
+	# buttons grey out correctly at either end; it keeps this layer selected.
+	ui.refresh_tile_picker()
+
+
+# ---------------------------------------------------------------------------
+# Right-click move (M6): Lanes mode drags lane points, Buildings mode drags
+# buildings. One undo action per drag; the left button stays the tool's own
+# add/place action.
+# ---------------------------------------------------------------------------
+
+# The old "Move things" handler with LEFT → RIGHT and a kind. A left click is
+# NOT consumed here: it belongs to the lane/building handler that ran first.
+func _handle_drag_input(event: InputEvent, kind: String) -> void:
 	if event is InputEventMouseButton:
 		var click := event as InputEventMouseButton
-		if click.button_index == MOUSE_BUTTON_LEFT:
-			if click.pressed:
-				_grab_move_target(click.position)
-			else:
-				_commit_pending()
-			get_viewport().set_input_as_handled()
+		if click.button_index != MOUSE_BUTTON_RIGHT:
 			return
+		if click.pressed:
+			_grab_move_target(click.position, kind)
+		else:
+			_commit_pending()
+		get_viewport().set_input_as_handled()
 	elif event is InputEventMouseMotion:
 		if _drag.is_empty():
 			return
 		# Same guard as tile strokes: if the release was eaten by the UI panel,
 		# end the drag instead of moving on every later mouse move.
-		if not (event.button_mask & MOUSE_BUTTON_MASK_LEFT):
+		if not (event.button_mask & MOUSE_BUTTON_MASK_RIGHT):
 			_commit_pending()
 			return
 		_drag_move(event.position)
 		get_viewport().set_input_as_handled()
 
 
-# Grab the NEAREST draggable thing under the cursor, in viewport pixels: any
-# lane point under lanes/, or any building under buildings/<team>/ (the
-# scaffold's pre-placed castle/barracks included). Position-only: names, team
-# metadata, subtypes and point counts never change; re-parenting is out of
-# scope (M5 fixed decision 3).
-func _grab_move_target(viewport_pos: Vector2) -> void:
+# Grab the NEAREST draggable thing of THIS MODE's kind under the cursor, in
+# viewport pixels: in Lanes mode any lane point under lanes/, in Buildings mode
+# any building under buildings/<team>/ (the scaffold's pre-placed
+# castle/barracks included). Kind scoping is the M6 owner decision: a Lanes-mode
+# right-press never grabs a building and a Buildings-mode one never grabs a lane
+# point. Position-only: names, team metadata, subtypes and point counts never
+# change; re-parenting is out of scope (M5 fixed decision 3). What the pick
+# MEASURES is the thing's own reach - a lane point, or a building's selection
+# footprint - so the grab follows what the author sees, and a press that misses
+# says by how much instead of doing nothing.
+func _grab_move_target(viewport_pos: Vector2, kind: String) -> void:
 	var best: Dictionary = {}
-	_lanes_pick(viewport_pos, best)
-	_buildings_pick(viewport_pos, best)
-	if best.is_empty() or best.get("distance", INF) > MOVE_PICK_RADIUS:
+	if kind == "lane":
+		_lanes_pick(viewport_pos, best)
+	elif kind == "building":
+		_buildings_pick(viewport_pos, best)
+	if best.is_empty():
+		return
+	if best.get("distance", INF) > MOVE_PICK_RADIUS:
+		# The silent refusal read as "right-click is broken": name the nearest
+		# thing of this kind and the reach, both in the same viewport pixels the
+		# pick compared. Same gate for both kinds, same wording shape.
+		ui.log_line("Nearest %s is %.0f px away - right-click within %.0f px to grab it." % [
+				"lane point" if kind == "lane" else "building",
+				float(best.get("distance", 0.0)), MOVE_PICK_RADIUS])
 		return
 	# NO UndoRedo call at grab, on purpose: a press may be released without any
 	# motion, and the runtime UndoRedo has NO cancel_action() to abandon an open
@@ -597,6 +733,18 @@ func _grab_move_target(viewport_pos: Vector2) -> void:
 		lane_overlay.queue_redraw()
 	ui.log_line("Grabbed %s (drag to move; release to commit)." % _node_label(
 			best.get("node"), int(best.get("index", -1))))
+	if best.get("kind") == "building":
+		# A footprint grab may land on the art or the selection ring, far from
+		# the origin _drag_move snaps. Remember how far from the origin the press
+		# landed so the first motion keeps the building where the author grabbed
+		# it instead of teleporting its origin under the cursor. Lane drags are
+		# untouched: a lane point IS its own position.
+		var grabbed: Node2D = best.get("node") as Node2D
+		var grabbed_team: CanvasItem = grabbed.get_parent() as CanvasItem
+		if grabbed_team != null:
+			var press_local: Vector2 = LaneLogic.viewport_to_node_xform(
+					grabbed_team, get_viewport().get_canvas_transform()).affine_inverse() * viewport_pos
+			best["grab_offset"] = grabbed.position - press_local
 	_drag = best
 
 
@@ -622,7 +770,84 @@ func _lanes_pick(viewport_pos: Vector2, best: Dictionary) -> void:
 				best["distance"] = distance
 
 
-# Nearest building under buildings/<team>; its position is team-node-local.
+# The game already knows how big a unit is to a CLICK: Collisions.setup() is
+# the loader the game itself uses at spawn, and it copies collisions/select's
+# position + circle radius into unit.selection_position / unit.selection_radius,
+# which is exactly what in-game click-select reads (utils/util.gd
+# click_distance(), controls/selection.gd). setup() is a pure data copy - no
+# quadtree, no WorldState write, no map_manager - so the editor may run it on
+# its own copy of a map without touching gameplay. Selection data is filled in
+# when a map is installed (_install_map) and when a building is placed, which
+# is how every building enters this editor; picking only reads the fields.
+func _sync_building_selection(map: Node) -> void:
+	if map == null:
+		return
+	var buildings_node: Node = map.get_node_or_null("buildings")
+	if buildings_node == null:
+		return
+	for team in buildings_node.get_children():
+		for building in team.get_children():
+			_sync_one_building_selection(building)
+
+
+func _sync_one_building_selection(building: Node) -> void:
+	# Not a Unit-derived building (no selection fields to fill): skip.
+	if building.get("selection_radius") == null:
+		return
+	Collisions.setup(building)
+
+
+# Team COLOR, rebuilt from the saved `team` on install — the sibling of
+# _sync_building_selection, for the same reason: the sprite animation that IS
+# the color does not survive this editor's save path. PackedScene.pack() writes
+# overrides for nodes the packed root OWNS, and a building instance's internal
+# sprites belong to the instance, so nothing under buildings/<team>/<name>/…
+# is written (measured on 4.7.2: an animation/visible/z_index change on a
+# grandchild is lost across save+reload; only the instance ROOT's
+# position/team/subtype survive). The shipping maps carry red/neutral sprites in
+# their files because they were authored in the Godot editor, which tracks
+# instance overrides; the scaffold and placed buildings cannot. So `team` on the
+# instance root is the durable truth and the preview is re-derived from it, the
+# same mapping Unit.setup_team applies when the game boots.
+func _sync_building_team_visuals(map: Node) -> void:
+	if map == null:
+		return
+	var buildings_node: Node = map.get_node_or_null("buildings")
+	if buildings_node == null:
+		return
+	for team_dir in buildings_node.get_children():
+		for building in team_dir.get_children():
+			var stored_team: Variant = building.get("team")
+			var fallback: Variant = team_dir.get("name")
+			BuildingLogic.apply_editor_team_visuals(building,
+					stored_team if stored_team is String else str(fallback))
+
+
+# Selection data, read defensively: an editor map can hold a Node2D that is not
+# a Unit, and Unit's own defaults are untyped (int) until setup() runs.
+func _selection_offset(node: Node) -> Vector2:
+	var raw: Variant = node.get("selection_position")
+	if raw is Vector2:
+		return raw as Vector2
+	return Vector2.ZERO
+
+
+func _selection_radius(node: Node) -> float:
+	var raw: Variant = node.get("selection_radius")
+	if raw is float:
+		return raw as float
+	if raw is int:
+		return float(raw)
+	return 0.0
+
+
+# Nearest building under buildings/<team>, measured against its SELECTION
+# FOOTPRINT, not its origin: a tower's selection circle (radius 45) is centred
+# 20px above the node origin and its art reaches ~68px above it, so a
+# distance-to-origin pick could only ever grab a spot near the origin. That is
+# why right-clicking the visible body of a zoomed-in building did nothing. The
+# stored position stays the node origin, so dragging and 64px snapping behave
+# exactly as before.
 func _buildings_pick(viewport_pos: Vector2, best: Dictionary) -> void:
 	var buildings_node := map_root.get_node_or_null("buildings")
 	if buildings_node == null:
@@ -632,13 +857,23 @@ func _buildings_pick(viewport_pos: Vector2, best: Dictionary) -> void:
 		if team_item == null:
 			continue
 		var xform := LaneLogic.viewport_to_node_xform(team_item, get_viewport().get_canvas_transform())
+		var scale := absf(xform.get_scale().x)
 		for building in team.get_children():
-			var distance := (xform * (building as Node2D).position).distance_to(viewport_pos)
+			var node := building as Node2D
+			if node == null:
+				continue
+			var footprint_center: Vector2 = xform * (node.position + _selection_offset(node))
+			var footprint_radius: float = maxf(0.0, _selection_radius(node) * scale)
+			# Distance to the footprint EDGE, floored at 0: pressing inside the
+			# selection circle is a hit, pressing outside it must still land
+			# within the pick budget. Same viewport space as the lane pick, so
+			# zoom cannot change which thing is nearest.
+			var distance := maxf(0.0, footprint_center.distance_to(viewport_pos) - footprint_radius)
 			if distance < best.get("distance", INF):
 				best["kind"] = "building"
 				best["node"] = building
 				best["index"] = -1
-				best["orig"] = (building as Node2D).position
+				best["orig"] = node.position
 				best["distance"] = distance
 
 
@@ -659,39 +894,59 @@ func _drag_move(viewport_pos: Vector2) -> void:
 		lane_overlay.queue_redraw()
 	else:
 		var team = node.get_parent()
-		var local := LaneLogic.snap_point(
-				LaneLogic.viewport_to_node_xform(team as CanvasItem, canvas).affine_inverse() * viewport_pos)
+		var press_local: Vector2 = LaneLogic.viewport_to_node_xform(
+				team as CanvasItem, canvas).affine_inverse() * viewport_pos
+		# The offset the grab recorded (Vector2.ZERO for an origin press, and for
+		# every lane drag): the point that was grabbed follows the cursor, while
+		# the snap still runs on the ORIGIN, so a moved building lands on the
+		# same 64px grid a freshly placed one would.
+		var grab_offset: Vector2 = _drag.get("grab_offset", Vector2.ZERO)
+		var local := LaneLogic.snap_point(press_local + grab_offset)
 		(node as Node2D).set("position", local)
 
 
 func _paint_at(viewport_pos: Vector2, erase: bool) -> void:
-	var brush := ui.selected_brush()
-	var layer := TileBrush.layer_for_brush(map_root, brush)
+	var path := ui.selected_layer_path()
+	var layer := TileBrush.layer_for_path(map_root, path)
 	if layer == null:
-		ui.log_line("REFUSED: no TileMapLayer for brush '%s'." % brush)
+		# Covers an empty map (the picker reads "no layers") and a hand-made map
+		# with a node under tiles/… that is not a TileMapLayer.
+		ui.log_line("REFUSED: no TileMapLayer at '%s'." % path)
 		return
-	# The brush dropdown is live: it can change while a button is held. Close the
+	# The layer dropdown is live: it can change while a button is held. Close the
 	# stroke so the new layer gets its own undo action and its own walls guard
 	# instead of silently bypassing both mid-drag.
 	if not _stroke.is_empty() and layer != _stroke.get("layer"):
 		_commit_pending()
 	var cell_size := TileBrush.cell_size_of(layer)
 	if cell_size == Vector2i.ZERO:
-		ui.log_line("REFUSED: the '%s' TileSet has no cell size." % brush)
+		ui.log_line("REFUSED: the '%s' TileSet has no cell size." % path)
 		return
 	# Erase needs no tile; painting does. Checked before the stroke opens so a
 	# misconfigured picker never leaves an empty undo action hanging.
 	var tile: Dictionary = {} if erase else ui.selected_tile()
 	if not erase and tile.is_empty():
-		ui.log_line("No tile selected.")
+		ui.log_line("No tile selected — the picker has nothing for the '%s' layer." % path)
 		return
 
 	if _stroke.is_empty():
-		if brush == "walls":
-			var guard := TileBrush.walls_guard_message(map_root, brush, layer)
-			if guard != "":
-				ui.log_line(guard)
-				return
+		# The guard decides by KIND (only the walls layer is guarded — the ground
+		# layers all share an 8px TileSet, trees are 24px, and both legitimately
+		# differ from tile_size).
+		var guard := TileBrush.walls_guard_message(map_root, ui.selected_layer_kind(), layer)
+		if guard != "":
+			ui.log_line(guard)
+			return
+		# A layer paints the ONE tile set it is named after. The picker lists only
+		# that set's tiles, so this is the guard for a tile that arrives anyway —
+		# a pick list that has not caught up with the tree, or a stroke built by a
+		# caller that picked a tile itself. Same shape as the walls guard: refuse
+		# BEFORE the stroke opens, so a refused stroke never becomes an undo step.
+		var palette_guard := TileBrush.tile_refusal_note(map_root, layer,
+				ui.selected_layer_kind(), int(tile.get("source_id", -1)))
+		if palette_guard != "":
+			ui.log_line(palette_guard)
+			return
 		# The UndoRedo action is NOT opened here: it is created at commit. The
 		# runtime UndoRedo has no cancel_action() (editor-only API), so a stroke
 		# that ends without touching a cell must never have opened one. Ops
@@ -754,15 +1009,15 @@ func _paint_cell_in_stroke(layer: TileMapLayer, coords: Vector2i, recorded: Dict
 		layer.set_cell(coords, source_id, atlas, 0)
 
 
-# Close ALL pending tool work — a move drag and a tile stroke — at the same
-# lifecycle points: release, Escape, mode switch, map install, save, validate,
-# play, exit, Undo/Redo. Safe to call when nothing is open.
+# Close ALL pending tool work — a right-press drag and a tile stroke — at the
+# same lifecycle points: release, Escape, mode switch, map install, save,
+# validate, play, exit, Undo/Redo. Safe to call when nothing is open.
 func _commit_pending() -> void:
 	_commit_drag()
 	_commit_stroke()
 
 
-# Close the active Move-tool drag as ONE undo action, created here at commit
+# Close the active right-press drag as ONE undo action, created here at commit
 # (never at grab — see _grab_move_target on why: the runtime UndoRedo cannot
 # cancel an opened action, and a press without motion must leave no trace). A
 # changed position commits; a position back at the original leaves no history

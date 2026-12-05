@@ -23,13 +23,24 @@ const _TEAM_STRUCTURE_NAMES := ["castle", "barrack", "tower"]
 # The team directories map_manager.setup_buildings iterates.
 const _TEAM_DIRECTORIES := ["blue", "red"]
 
-# The three TileMapLayers base_map.gd reads in @onready; navigation.gd also
-# reads `map.walls` for jump-point pathfinding.
-const _REQUIRED_TILE_LAYERS := [
-	"tiles/ground/Ground",
-	"tiles/walls/Walls",
-	"tiles/trees/Trees",
-]
+# The TileMapLayers a map must have: tiles/walls/Walls and tiles/trees/Trees
+# are read by base_map.gd in @onready and by navigation.gd for jump-point
+# pathfinding, and tiles/ground/Ground is the autotiling base layer the scaffold
+# creates first (terrain matching only works inside one layer, so the mixed
+# grass/mud/brick transitions live there). Everything else under tiles/ground is
+# the author's own per-texture layers, in whatever order they arranged them:
+# any TileMapLayer there is legal, so the validator checks their SHAPE (right
+# type, tile_set assigned) and says nothing about their order.
+const _REQUIRED_TILE_LAYERS := {
+	"tiles/ground/Ground": "the autotiling base ground layer, first in tiles/ground",
+	"tiles/walls/Walls": "base_map.gd reads it in @onready and navigation.gd grids pathfinding on it",
+	"tiles/trees/Trees": "base_map.gd reads it in @onready",
+}
+
+# The container whose children are author-orderable ground layers (must exist as
+# a node, and only TileMapLayers may live in it — anything else would show up
+# in the editors' layer pickers as a broken entry).
+const _GROUND_CONTAINER := "tiles/ground"
 
 
 func validate(map: Node) -> Array:
@@ -87,13 +98,31 @@ func _check_tiles(map: Node, problems: Array) -> void:
 	for path in _REQUIRED_TILE_LAYERS:
 		var layer = map.get_node_or_null(path)
 		if layer == null:
-			_fail(problems, "missing required TileMapLayer '%s' (base_map.gd reads it in @onready)" % path)
+			_fail(problems, "missing required TileMapLayer '%s' (%s)" % [path, _REQUIRED_TILE_LAYERS[path]])
 			continue
 		if not layer is TileMapLayer:
 			_fail(problems, "'%s' must be a TileMapLayer (got %s)" % [path, layer.get_class()])
 			continue
 		if layer.tile_set == null:
 			_fail(problems, "TileMapLayer '%s' has no tile_set assigned" % path)
+
+	# The author's own ground layers: legal in any number and any order, but they
+	# must be TileMapLayers with a tile_set, or the editors' layer pickers offer
+	# a layer that cannot be painted.
+	var container = map.get_node_or_null(_GROUND_CONTAINER)
+	if container != null:
+		var base_ground: Node = map.get_node_or_null("tiles/ground/Ground")
+		for child in container.get_children():
+			if child == base_ground:
+				continue  # already covered as a required layer
+			if not child is TileMapLayer:
+				_fail(problems, "'%s/%s' must be a TileMapLayer (got %s) — the editors paint tiles/ground's layers in tree order"
+						% [_GROUND_CONTAINER, child.name, child.get_class()])
+			elif child.tile_set == null:
+				_fail(problems, "ground TileMapLayer '%s/%s' has no tile_set assigned" % [_GROUND_CONTAINER, child.name])
+			elif child.get_child_count() > 0:
+				_warn(problems, "ground layer '%s/%s' has children; TileMapLayer children are not part of the tile contract"
+						% [_GROUND_CONTAINER, child.name])
 
 	# navigation.gd feeds the WALLS layer's used-cell coordinates directly into
 	# a pathfinding grid built from base_map's `tile_size`, so a walls TileSet

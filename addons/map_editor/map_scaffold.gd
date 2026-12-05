@@ -17,6 +17,7 @@ extends RefCounted
 # =============================================================================
 
 const BASE_MAP_SCRIPT := preload("res://map/maps/base_map.gd")
+const BuildingLogic := preload("res://addons/map_editor/building_logic.gd")
 const SOURCE_MAP := preload("res://map/maps/one_lane_map.tscn")
 const CASTLE_SCENE := preload("res://unit/buildings/castle.tscn")
 const BARRACK_SCENE := preload("res://unit/buildings/barrack.tscn")
@@ -34,6 +35,19 @@ static func default_lane_points() -> PackedVector2Array:
 		Vector2(324, 737), Vector2(367, 635), Vector2(527, 526),
 		Vector2(661, 444), Vector2(737, 313),
 	])
+
+# The ground layers a new map starts with: one TileMapLayer per ground texture,
+# named and ordered exactly as the three shipping maps name theirs (their
+# tiles/ground has Ground + Grass / Grass Dark / Mud / Brick Old / Brick /
+# Brick Square / Water, all sharing the one ground TileSet). This is only the
+# STARTING order — the editors reorder these among their siblings (TileBrush
+# .move_layer), and PackedScene saves the resulting tree order.
+const GROUND_LAYERS := ["Ground", "Grass", "Grass Dark", "Mud",
+		"Brick Old", "Brick", "Brick Square", "Water"]
+# Water is half-transparent in every shipping map, which is how the authoring
+# convention lets water sit over the ground it covers.
+const WATER_LAYER_NAME := "Water"
+const WATER_MODULATE := Color(1, 1, 1, 0.501961)
 
 const FOG_COLOR := Color(0.392157, 0.392157, 0.392157, 1)
 const LANE_COLOR := Color(1, 1, 1, 0.196078)
@@ -107,7 +121,8 @@ func _assign_owner(node: Node, owner: Node) -> void:
 
 
 # ---------------------------------------------------------------------------
-# tiles/ — Ground, Walls, Trees TileMapLayers with the shared TileSets
+# tiles/ — one TileMapLayer per ground texture, plus the Walls and Trees
+# contract layers, all sharing the shipping maps' TileSets
 # ---------------------------------------------------------------------------
 
 func _build_tiles(map: Node) -> void:
@@ -123,7 +138,16 @@ func _build_tiles(map: Node) -> void:
 	ground.name = "ground"
 	ground.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
 	tiles.add_child(ground)
-	_add_layer("Ground", sets["ground"], ground)
+	# Every ground layer gets the SAME TileSet (the shipping maps' ground
+	# TileSet, with all its atlas sources and terrain autotiling), so painting
+	# on any of them can place any ground tile — the split is about draw order
+	# and authoring organization, not about restricting palettes. Terrain
+	# matching only ever works within one layer, which is why the base "Ground"
+	# layer stays first: it is where mixed grass/mud/brick transitions tile.
+	for layer_name in GROUND_LAYERS:
+		var layer := _add_layer(layer_name, sets["ground"], ground)
+		if layer_name == WATER_LAYER_NAME:
+			layer.modulate = WATER_MODULATE
 
 	var walls := Node2D.new()
 	walls.name = "walls"
@@ -232,6 +256,15 @@ func _add_building(parent: Node, scene: PackedScene, building_name: String,
 	building.position = position
 	building.subtype = subtype
 	building.team = team
+	# Team metadata alone is not a color. The building scenes ship the blue
+	# "default" animation and the recolor otherwise happens at runtime
+	# (Unit.setup_team -> set_anim via reset_unit), so a scaffold that only sets
+	# `team` walks into both editors all blue — red castle included. Apply the
+	# same mapping the placement paths use (BuildingLogic.apply_editor_team_visuals,
+	# as called in map_editor_plugin.gd and map/editor/map_editor.gd), which is
+	# also what the shipping maps store on their instances: buildings/red/*
+	# sprites animate "red", neutrals "neutral", blue stays "default".
+	BuildingLogic.apply_editor_team_visuals(building, team)
 	parent.add_child(building)
 	return building
 

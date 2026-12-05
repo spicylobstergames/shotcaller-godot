@@ -15,6 +15,10 @@ var _dock: Control
 var _lane_mode := false
 var _placement_mode := false
 var _tile_mode := false
+# The scene root the dock's tile pick list currently describes. _sync_dock_to_scene
+# compares against it so a pick-list rebuild happens once per scene, not once per
+# node selection inside that scene.
+var _picker_scene: Node = null
 # Active paint stroke: {"layer": TileMapLayer, "erase": bool,
 # "undo": {"x:y": old cell state}} — one undo_redo action per stroke.
 var _stroke: Dictionary = {}
@@ -27,7 +31,20 @@ func _enter_tree() -> void:
 	_dock.new_lane_requested.connect(_add_lane)
 	_dock.building_mode_requested.connect(_set_building_mode)
 	_dock.tile_mode_requested.connect(_set_tile_mode)
+	# The dock's Move up / Move down buttons report a delta; the node move and its
+	# single undo action happen here, where EditorUndoRedoManager lives.
+	_dock.layer_move_requested.connect(_on_layer_move)
 	add_control_to_dock(DOCK_SLOT_LEFT_UR, _dock)
+	# The dock's layer dropdown is a picture of the tree of the scene being edited,
+	# and its order watch (editor_dock.gd::_watch_ground_order) is bound to that
+	# scene's tiles/ground container, so opening, switching or closing a scene has
+	# to re-read it. Probed 4.7.2 signatures: scene_changed(scene_root: Node) and
+	# scene_closed(filepath: String) — one argument each, different types, hence two
+	# handlers. The third hook is _edit (see below). All three funnel into
+	# _sync_dock_to_scene, which refreshes at most once per scene ROOT so selecting
+	# a lane or a building inside the same map does not rebuild the tile icons.
+	scene_changed.connect(_on_scene_changed)
+	scene_closed.connect(_on_scene_closed)
 
 
 # Canvas input forwarding is gated on the plugin HANDLING the currently
@@ -46,12 +63,53 @@ func _handles(object: Object) -> bool:
 
 
 # Required companions of _handles; the lane tool keeps no per-object state.
+# _edit IS the reliable "what am I editing now" callback — it is what catches a
+# switch between two already-open scene tabs, which scene_changed (documented for a
+# scene that has just been opened) does not promise to report.
 func _edit(_object: Object) -> void:
-	pass
+	_sync_dock_to_scene()
 
 
 func _make_visible(_visible: bool) -> void:
 	pass
+
+
+# Re-read the dock's layer / tile / block pick list when the editor has moved to a
+# different scene, which also rebinds the dock's tiles/ground order watch to the new
+# scene's container (that rebind lives in refresh_tile_picker). Gated on the tile
+# tools being on screen — entering tile mode refreshes anyway — and on the ROOT
+# actually changing, because a rebuild regenerates the tile preview icons.
+func _sync_dock_to_scene() -> void:
+	if not _tile_mode or _dock == null:
+		return
+	if _picker_scene != null and not is_instance_valid(_picker_scene):
+		# GDScript compares a freed reference as unequal, which would otherwise make
+		# every _edit refresh. A closed scene's watch dies with its container.
+		_picker_scene = null
+	var root: Node = EditorInterface.get_edited_scene_root()
+	if root == _picker_scene:
+		return
+	_picker_scene = root
+	# The notes the dock deduplicates by TEXT describe the scene that was here
+	# before; drop them so the next scene's identically named layer is explained
+	# rather than silently swallowed.
+	_dock.forget_refusal_notes()
+	_dock.refresh_tile_picker()
+
+
+func _on_scene_changed(_scene_root: Node) -> void:
+	_sync_dock_to_scene()
+
+
+# scene_closed fires while the closing scene is STILL in the tree (its nodes are
+# freed just after the signal), so reading the tree right now would re-list the
+# dying scene's layers and rebind the watch to a container about to be freed. One
+# deferred step lands on whatever scene the editor ends up on — possibly none, which
+# is the honest thing for the dropdown to say.
+func _on_scene_closed(_filepath: String) -> void:
+	_picker_scene = null
+	if _tile_mode and _dock != null:
+		_sync_dock_to_scene.call_deferred()
 
 
 func _exit_tree() -> void:
@@ -300,8 +358,10 @@ func _place_building(viewport_pos: Vector2) -> void:
 
 
 # ---------------------------------------------------------------------------
-# Tile painting mode (Phase 4): ground/walls/trees brushes; left-click paints
-# the picked tile, right-click erases; both drag; one undo step per stroke.
+# Tile painting mode (Phase 4): the dock picks WHICH TileMapLayer to paint
+# (tiles/ground's layers in the map's draw order, then Walls, then Trees);
+# left-click paints the picked tile, right-click erases; both drag; one undo
+# step per stroke.
 # ---------------------------------------------------------------------------
 
 func _set_tile_mode(active: bool) -> void:
@@ -324,16 +384,43 @@ func _set_tile_mode(active: bool) -> void:
 		if map_root != null:
 			EditorInterface.edit_node(map_root)
 		_dock.refresh_tile_picker()
-		var brush: String = _dock.selected_brush()
-		var layer := TileBrush.layer_for_brush(map_root, brush)
+		# Entering tile mode always rebuilds the list, so record which scene that
+		# list now describes; _sync_dock_to_scene only fires on a different one.
+		_picker_scene = EditorInterface.get_edited_scene_root()
+		var path: String = _dock.selected_layer_path()
+		var layer := TileBrush.layer_for_path(map_root, path)
 		if layer == null:
-			_dock.log_line("Paint-tiles ON, but there is no '%s' layer in this scene." % TileBrush.BRUSHES.get(brush, brush))
+			var offered: Array[String] = []
+			for entry in TileBrush.paintable_layers(map_root):
+				offered.append(String(entry["name"]))
+			_dock.log_line(("Paint-tiles ON, but there is no TileMapLayer at '%s' in this scene%s.") % [
+					path if path != "" else "(nothing selected)",
+					" — it has: " + ", ".join(offered) if not offered.is_empty() else ", no paintable layers"])
 		else:
-			var guard := TileBrush.walls_guard_message(map_root, brush, layer)
+			var guard := TileBrush.walls_guard_message(map_root, _dock.selected_layer_kind(), layer)
 			if guard != "":
 				_dock.log_line(guard)
 			else:
-				_dock.log_line("Paint-tiles ON: '%s' brush — left-click paints, right-click erases, drag works, Escape exits." % brush)
+				# Say which tile set this layer answers to: a layer paints the ONE
+				# tile set it is named after, so the picker now holds one texture's
+				# tiles rather than the whole TileSet's. The two contract layers are
+				# the exception and say why (Walls needs both of its team sources).
+				var palette: Dictionary = TileBrush.layer_palette(map_root, layer,
+						_dock.selected_layer_kind())
+				if palette.is_empty():
+					_dock.log_line(("Paint-tiles ON: '%s' layer paints its whole TileSet (%s) — gameplay "
+							+ "reads this layer by name, so every tile set in it stays paintable. "
+							+ "Left-click paints, right-click erases, drag works, Escape exits.") % [
+									path, ", ".join(TileBrush.tile_set_names(layer.tile_set))])
+				elif int(palette["source_id"]) >= 0:
+					_dock.log_line(("Paint-tiles ON: '%s' layer paints only the tile set it is named after "
+							+ "— '%s' (%d tiles). Left-click paints, right-click erases, drag works, "
+							+ "Escape exits.") % [path, String(palette["name"]), int(palette["tiles"])])
+				else:
+					# An empty palette already has its own note in refresh_tile_picker,
+					# which names the tile sets the layer could be renamed to.
+					_dock.log_line(("Paint-tiles ON: '%s' layer — left-click paints, right-click erases, "
+							+ "drag works, Escape exits.") % path)
 	else:
 		_dock.log_line("Paint-tiles OFF.")
 	update_overlays()
@@ -343,20 +430,49 @@ func _paint_at(viewport_pos: Vector2, erase: bool) -> void:
 	var map_root := _map_root()
 	if map_root == null:
 		return
-	var brush: String = _dock.selected_brush()
-	var layer := TileBrush.layer_for_brush(map_root, brush)
+	var path: String = _dock.selected_layer_path()
+	var layer := TileBrush.layer_for_path(map_root, path)
 	if layer == null:
 		return
+	# The layer dropdown is live: it can change while a button is held. Close the
+	# stroke so the new layer gets its own undo action AND its own guards, instead
+	# of having its cells land inside the action opened for the layer the drag
+	# started on. (The runtime editor does this since M7; the two editors now match.)
+	if not _stroke.is_empty() and layer != _stroke.get("layer"):
+		_commit_stroke()
 	var cell_size := TileBrush.cell_size_of(layer)
 	if cell_size == Vector2i.ZERO:
-		_dock.log_line("The '%s' layer has no TileSet — nothing to paint." % brush)
+		_dock.log_line("The '%s' layer has no TileSet — nothing to paint." % path)
+		return
+	# Read the picked tile BEFORE the stroke opens: the palette guard below needs
+	# its source id, and a refusal must never leave an action open
+	# (EditorUndoRedoManager has no cancel_action() either).
+	var tile: Dictionary = {} if erase else _dock.selected_tile()
+	# An empty pick list — "no tiles" — reads as selected item 0 with nothing behind
+	# it, which is a Dictionary with no source_id. Painting with it would reach
+	# set_cell(coords, -1, …) and ERASE the layer under a "Paint tiles" label: a
+	# left-click destroying ground the author did not ask to remove. Erase passes
+	# -1 on purpose; a paint may not.
+	if not erase and tile.is_empty():
+		_dock.log_line("No tile selected — the picker has nothing for the '%s' layer." % path)
 		return
 	if _stroke.is_empty():
-		if brush == "walls":
-			var guard := TileBrush.walls_guard_message(map_root, brush, layer)
-			if guard != "":
-				_dock.log_line(guard)
-				return
+		# The guard decides by KIND (only the walls layer is guarded; the ground
+		# layers share an 8px TileSet and trees are 24px, both legitimately
+		# different from tile_size).
+		var guard := TileBrush.walls_guard_message(map_root, _dock.selected_layer_kind(), layer)
+		if guard != "":
+			_dock.log_line(guard)
+			return
+		# A layer paints the ONE tile set it is named after. The dock's picker
+		# lists only that set's tiles, so this catches a tile that arrives anyway
+		# — a pick list that has not caught up with the tree, or a stroke built
+		# from a pick the caller made itself. Refused before the action opens.
+		var palette_guard := TileBrush.tile_refusal_note(map_root, layer,
+				_dock.selected_layer_kind(), int(tile.get("source_id", -1)))
+		if palette_guard != "":
+			_dock.log_line(palette_guard)
+			return
 		# One undo_redo action per stroke: every cell touched records its
 		# previous paint state (see _paint_cell_in_stroke).
 		get_undo_redo().create_action("Erase tiles" if erase else "Paint tiles")
@@ -373,7 +489,6 @@ func _paint_at(viewport_pos: Vector2, erase: bool) -> void:
 	else:
 		cells = TileBrush.block_cells(TileBrush.viewport_to_cell(layer, viewport_pos, camera),
 				_dock.selected_block_cells())
-	var tile: Dictionary = {} if erase else _dock.selected_tile()
 	var source_id: int = -1 if erase else tile.get("source_id", -1)
 	var atlas: Vector2i = Vector2i(-1, -1) if erase else tile.get("atlas_coords", Vector2i(-1, -1))
 	var mirror_size := TileBrush.mirror_size_for(layer)
@@ -422,6 +537,63 @@ func _commit_stroke() -> void:
 		return
 	get_undo_redo().commit_action()
 	_stroke = {}
+
+
+# ---------------------------------------------------------------------------
+# Layer order: a ground layer's slot among tiles/ground's children IS the map's
+# draw order (Godot draws a container's children in tree order) and the .tscn
+# saves that order, so Move up / Move down changes the map's look and keeps it.
+# Walls and Trees are never movable: gameplay reads them by name (base_map.gd
+# @onready, navigation.gd jump points), so their relative order is part of the
+# contract. One move is one Ctrl+Z step.
+# ---------------------------------------------------------------------------
+
+# TileBrush decides WHETHER a move is legal and WHERE the layer lands —
+# layer_move_target() is the same computation move_layer() acts on. The move
+# itself is performed by the action's do method, because
+# EditorUndoRedoManager.commit_action() EXECUTES the do methods (the dock's other
+# edits work exactly this way: _add_lane and _place_building never mutate
+# eagerly, they queue add_child/set_owner). Performing it here as well would
+# apply it twice.
+func _on_layer_move(delta: int) -> void:
+	_commit_stroke()  # an open stroke is its own undo step; history order matters
+	var map_root := _map_root()
+	if map_root == null:
+		_dock.log_line("No BaseMap scene is being edited — nothing to reorder.")
+		return
+	var path: String = _dock.selected_layer_path()
+	var target := TileBrush.layer_move_target(map_root, path, delta)
+	if target < 0:
+		_dock.log_line(("Move %s refused for '%s': only tiles/ground layers reorder, they must exist, "
+				+ "and they must not already be at that end. Walls and Trees are contract layers.") % [
+						"up" if delta < 0 else "down", path if path != "" else "(nothing selected)"])
+		_dock.refresh_tile_picker()  # re-greys the buttons against the real state
+		return
+	var layer := TileBrush.layer_for_path(map_root, path)
+	var container := layer.get_parent()
+	# Godot 4.7: a node's slot is `get_index()`. `get_index_in_parent()` does not
+	# exist in this build (probed, and pinned by _test_ground_order_watch), and
+	# calling it is not a silent null: the failed dynamic call prints a SCRIPT
+	# ERROR and aborts this function, so the caller would get UndoRedo's default
+	# and the recorded index would be 0 — i.e. "move to the top".
+	var original: int = layer.get_index()  # BEFORE the move: this is what undo restores
+	# Same index recipe as the runtime editor, same honest limit: it is exact for
+	# undoing this dock's own moves in order, and a hand edit of tiles/ground's
+	# children in the Scene tree between a move and its Ctrl+Z makes the recorded
+	# slot mean something else (Godot clamps an out-of-range index silently rather
+	# than erroring). Undoing a hand edit is the editor's own action's job.
+	var undo_redo := get_undo_redo()
+	undo_redo.create_action("Move layer up" if delta < 0 else "Move layer down")
+	undo_redo.add_do_method(container, "move_child", layer, target)
+	undo_redo.add_undo_method(container, "move_child", layer, original)
+	undo_redo.commit_action()  # executes the do method: the move happens here
+	_dock.log_line("%s: tiles/ground slot %d -> %d (one Ctrl+Z step)" % [
+			layer.name, original, layer.get_index()])
+	# Rebuild the pick list so the dropdown shows the order the move produced and
+	# the buttons grey out at either end. The moved layer stays selected because
+	# refresh_tile_picker preserves the selection by path.
+	_dock.refresh_tile_picker()
+	update_overlays()
 
 
 func _forward_canvas_draw_over_viewport(viewport_control: Control) -> void:

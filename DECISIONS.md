@@ -335,3 +335,415 @@ but unwired (like `unit_move_ended`) — do not rewire them. The old `agent.gd`
 signal connection, `Agent.on_arrive`, and every action `on_arrive` hook are
 gone; `tests/unit/test_arrival_dispatch.gd` pins the absence via a source
 lint. Golden replay unchanged; boot smoke unchanged.
+
+## D16 — Editor mode buttons: an off-signal is a group switch, not a deselect
+
+**Decision:** `editor_ui.gd::_on_mode_toggled(active, mode_name)` emits
+`mode_requested(mode_name)` when `active`, and on `active == false` emits `""`
+**only when the button's `ButtonGroup` has no pressed button left**
+(`group.get_pressed_button() == null`). One user action produces exactly one
+mode signal, and button/tool-box visibility is decided once, in
+`set_mode_active()`.
+
+**Why:** Godot's press path unpresses the previously lit group member *before*
+the newly pressed button reports its own `toggled(true)`
+(`BaseButton::_unpress_group()`; `get_pressed_button()` is a live scan of the
+group in 4.7.2 — `base_button.cpp:723-730`, a loop returning the first
+`is_pressed()`, with no cached "current" member to go stale). The previous
+one-liner, `mode_requested.emit(mode_name if active else "")`, read that
+outgoing `toggled(false)` as "drop every mode": `_set_mode("")` ran
+**re-entrantly inside the press**, its `set_mode_active(previous, false)`
+cleared the button that was mid-press, so the incoming button's own signal
+arrived as `toggled(false)` and the editor landed in `mode == ""` — the state
+that hides every tool box. Owner report: "clicking Buildings shows no buildings
+options". Lanes and Tiles looked fine only because their number-key shortcuts
+bypass the `ButtonGroup`. Measured with a clean (non-re-entrant) probe on
+4.7.2: `set_pressed(true)` on an unlit grouped button emits
+`toggled(prev, false)` then `toggled(new, true)`, with the group already
+pointing at the new button during the first emission.
+
+**Consequences:** do not re-fix this by special-casing one mode button or by
+deferring the emission — the guard is engine semantics. `allow_unpress = true`
+keeps the real deselect (re-click the lit mode) working: the group is then
+empty and `""` is still emitted, as are Escape and the number key. Host-driven
+lit-state changes go through `set_pressed_no_signal()`, which emits nothing, so
+GUI and host cannot ping-pong. Pinned by
+`tests/unit/test_map_editor_tools.gd::_test_mode_button_press`, which drives
+the buttons through a real `Button.set_pressed()` — the only route that can
+reproduce the defect, since `push_input` cannot toggle a grouped button.
+
+## D17 — Editor right-click picks a building by its selection footprint
+
+**Decision:** `map_editor.gd::_buildings_pick()` measures the right-press
+against the building's **selection footprint** — `collisions/select`'s position
+and circle radius, held as `selection_position` / `selection_radius`, scaled
+into viewport space by the canvas transform — with the distance to the ring
+edge floored at 0. Selection data is filled by the game's own loader,
+`Collisions.setup(building)`, on map install and on placement. `_drag_move`
+applies the `grab_offset` recorded at the grab (press point → origin) so a
+footprint grab does not jump the origin under the cursor, while the 64px snap
+still runs on the origin.
+
+**Why:** the pick compared the press to `node.position` only. A tower's
+selection circle (r=45) is centred 20px above the origin and its art reaches
+~68px above it, so a click on the visible body of a zoomed-in building measured
+51-68 viewport px from the origin — outside the 48px reach — and the refusal
+was silent, which read as "right-click can't select buildings". In-game
+click-select already uses this footprint (`controls/selection.gd`:
+`global_position + selection_position` through `Utils.circle_point_collision`),
+so mirroring it keeps editor picking and gameplay picking the same shape
+instead of inventing a third rule. `Collisions.setup()` is a pure data copy —
+no quadtree insert, no `WorldState` write, no `map_manager` — so the editor may
+run it on its own map copy without touching gameplay.
+
+**Consequences:** stored positions are unchanged (`best["orig"]` is still
+`node.position`), so dragging, snapping, saving, loading and the golden replay
+are untouched; only what the pick *measures* changed. `_sync_one_building_selection`
+skips nodes with no `selection_radius` (not Unit-derived) because
+`Collisions.setup()` dereferences `select.shape.radius` unguarded — a
+non-`CircleShape2D` select shape would error there. A near-miss press now logs
+the distance ("Nearest building is 159 px away - right-click within 48 px to
+grab it.") in the same viewport pixels the pick compared, instead of refusing
+in silence. `Utils.click_distance()` is origin-based and deliberately **not**
+mirrored: it is an attack-range helper, not a click-select helper. Pinned by
+`_test_building_footprint_pick` (ring grab out of origin reach, drag delta,
+grid snap, one undo action, near-miss log).
+
+## D18 — Map-editor building color is derived from the saved `team`, not from saved sprite overrides
+
+**Decision:** a building's editor color is produced by applying
+`BuildingLogic.apply_editor_team_visuals` — the same `sprites/body` animation swap
+(`"default"` / `"red"` / `"neutral"`) the placement paths already use — at two
+points: when the scaffold builds a new map (`map_scaffold.gd::_add_building`), and
+when any map is installed in the runtime editor
+(`map_editor.gd::_install_map` -> `_sync_building_team_visuals`, walking
+`buildings/<team>/<building>` and reading each building's own `team`). Sprite
+overrides inside a building instance are **not** persisted, and ownership of an
+instanced subtree is **not** widened to make them persist.
+
+**Why:** "New map" set `team` on all ten scaffold buildings but recolored no
+sprite, and every building scene ships the blue `"default"` animation, so a fresh
+map — red castle included — came into the editor all blue. Persisting the recolor
+is not available on these save paths: `PackedScene.pack()` writes overrides only
+for nodes the packed root OWNS, and a building instance's sprites belong to the
+instance. Measured on 4.7.2: `animation`, `visible` and `z_index` set on a
+grandchild are all dropped across save+reload (the saved map holds zero
+`animation =` lines and no instance-internal node blocks); only the instance
+ROOT's `position`/`team`/`subtype` survive. The shipping maps do carry red/neutral
+sprites in their files because they were authored in the Godot editor, which
+tracks instance overrides — a runtime-built tree cannot reproduce that. Widening
+ownership to flatten instance internals is the tempting wrong fix: it is what
+produced the original "name clashes with buildings/blue/castle/hud" load errors
+`map_scaffold.gd::_assign_owner` exists to avoid. `team` on the instance root is
+therefore the durable color source, and the game already treats it that way
+(`map_manager.setup_buildings` -> `Unit.reset_unit` -> `setup_team` -> `set_anim`),
+so gameplay colors were never broken — only the editor previews were.
+
+**Consequences:** a saved map reopened in the runtime editor is recolored on
+install; a saved map opened in the **Godot editor's dock** still shows the shipped
+blue art until the game boots (the owner chose to keep the recolor scoped to the
+map editors on 2026-11-29 rather than recoloring in `map/maps/base_map.gd`
+`_ready()` for every map load, which would put editor preview logic in the
+gameplay load path). Pinned by `tests/unit/test_map_editor.gd::_test_scaffold_team_colors`
+(all ten scaffold colors, each wanted animation really present in its
+`SpriteFrames`, expectations checked against `one_lane_map.tscn`, plus
+`team='red'` survives while the sprite override does not) and
+`tests/unit/test_map_editor_tools.gd::_test_building_team_colors` (New map colors,
+and an install whose sprites were pushed back to the shipped defaults recolors
+from `team`).
+
+## D19 — Ground tiles are one TileMapLayer per texture, and their order is the author's
+
+> **Amended by D20.** The part of this entry that rejects "one TileSet per layer"
+> argues that doing so "would stop grass↔mud↔brick transitions blending". Measured
+> on 4.7.2, that is not true of the shipping ground TileSet: all 1484 of its
+> `terrains_peering_bit` entries point at their own terrain, so no cross-texture
+> blending was ever configured. D19's layer set, names and order stand; D20 adds the
+> one-tile-set-per-layer palette gate on top of them.
+
+**Decision:** a new map scaffolds **eight** ground layers — `Ground`, `Grass`,
+`Grass Dark`, `Mud`, `Brick Old`, `Brick`, `Brick Square`, `Water` — all pointing
+at the shipping maps' **one** ground TileSet, with `Water` translucent
+(`modulate.a ≈ 0.5`) as the shipping maps draw it. The editors no longer carry a
+hard-coded ground/walls/trees brush trio: they list whatever the map actually has
+(`TileBrush.paintable_layers` — the `TileMapLayer` children of `tiles/ground` in
+tree order, then the two contract layers), and the author reorders a ground layer
+with Move layer up/down, which is `move_child` among `tiles/ground`'s children,
+one undo step. `tiles/walls/Walls` and `tiles/trees/Trees` are never movable. The
+validator still requires the three contract layers, but for the rest of
+`tiles/ground` it checks **shape only** (right type, `tile_set` assigned) and
+says nothing about how many layers there are or what order they sit in.
+
+**Why:** the three shipping maps already have this layer set — the author paints
+`Grass`/`Mud`/`Water` as separate layers, `Water` last so it reads as water over
+the ground under it — while `map_scaffold.gd` produced only `Ground`, so a New map
+did not match a shipped one and the per-texture structure had to be built by
+hand. Godot draws a container's children in **tree order** and `PackedScene.pack()`
+saves that order, so node order *is* the map's draw order and is already
+persistent: reordering needs a `move_child` call and nothing else, and a saved
+map reloads in the arrangement the author left it in (pinned through the
+`map_store` roundtrip). Two alternatives were rejected. (1) *One TileSet per
+layer*, each holding a single atlas source: the ground TileSet carries 7 terrains
+and 1516 peering-bit entries, and terrain matching works only **within one
+layer**, so splitting the atlases across TileSets would mean replicating those
+terrain definitions per layer and would stop grass↔mud↔brick transitions blending,
+buying a narrower tile dropdown for a real loss in how the map looks. Sharing one
+TileSet keeps every layer able to paint any ground tile — the split is about
+which layer a stroke lands on and what covers what, which is exactly what the
+pick list already chooses. (2) *An exported `layer_order` array on `BaseMap`*: a
+second source of truth for an order the tree already holds and already saves,
+free to drift out of agreement with what actually draws.
+
+**Consequences:** the tile tools' API changed shape — `TileBrush.BRUSHES` and
+`layer_for_brush()` are gone (replaced by `GROUND_CONTAINER`, `CONTRACT_LAYERS`,
+`paintable_layers`, `layer_for_path`, `layer_index`, `layer_move_target`,
+`move_layer`), `walls_guard_message()` now takes the entry's **kind** rather than
+a brush key, and both editors expose `selected_layer_path()` /
+`selected_layer_kind()` instead of `selected_brush()`. `kind` is read off the pick
+entry instead of derived from a name, so a ground layer called `Walls` cannot
+confuse the guard. A hand-made map with a non-`TileMapLayer` node in
+`tiles/ground` is now a validation error, because the editors would otherwise
+offer it as a layer they then refuse to paint. Two engine notes this work
+depended on, both probed on 4.7.2: the accessor is `Node.get_index()` —
+`get_index_in_parent()` does not exist (`has_method` is false, pinned by
+`tests/unit/test_tile_brush_logic.gd::_test_ground_order_watch`), and calling it
+is not a silent `null`: the failed dynamic call prints a `SCRIPT ERROR` — which
+this suite treats as a failure — and aborts the function, whose caller then
+receives the default `0`, and a `0` handed to `move_child` means "move to the
+top". (The `int(null) == 0` phrasing an earlier draft used is wrong twice over:
+the abort happens before any conversion, and `int(null)` is itself a script
+error.) So
+the reorder maths targets the **neighbour layer's** index, which is also what
+makes a move one slot in the order the author sees even when a stray node sits
+between two layers; and `OptionButton.select()` does not emit `item_selected`, so
+picker-side state (the Move buttons) is rebuilt by `refresh_tile_picker()` rather
+than by a selection change, headless or otherwise. The undo recipe is exactly
+reversible because the action records `move_child(layer, neighbour_index)` as do
+and `move_child(layer, <index before the move>)` as undo — and the move is
+performed BY that do method (both undo managers execute their do-methods at
+`commit_action()`, which is how the dock's lane and building edits already work),
+so nothing applies the move twice.
+Pinned by `tests/unit/test_tile_brush_logic.gd` (`_test_layer_discovery`,
+`_test_layer_reorder`, `_test_ground_order_watch`, `_test_move_refusal_note`),
+`tests/unit/test_map_editor.gd` (`_test_scaffold_ground_layers`, the `tiles/ground`
+shape checks in `_test_contract_gaps`), `tests/unit/test_map_store.gd` (a reorder
+survives save/load) and `tests/unit/test_map_editor_tools.gd` (`_test_layer_reorder`:
+gating, the refusal note logged per state change, selection kept by path, dropdown
+follows the tree, one undo per move, a refused move changes nothing, an open stroke
+committed first).
+
+**Two things the review pass added, both because "it works when the editor did it"
+is not the same as "it works when the author did it".**
+
+*(a) The Godot dock's pick list follows the tree, whatever changed it.* The runtime
+editor owns its undo stack, so its refresh hangs off `undo()`/`redo()`. The dock does
+not: Ctrl+Z there is the editor's, and a hand drag of the layer in the Scene tree dock
+is the author's. Refreshing only on mode-entry and on the dock's own Move left the
+dropdown listing an order the map would not draw in — with live-looking Move buttons —
+while painting stayed correct, which is the worst kind of stale UI because it is
+half-truthful. `EditorPlugin` extends Resource, so there is no `_process` to poll from
+(probed); the hook is `Node.child_order_changed`, which 4.7.2 exposes as a **signal**
+(there is no `tree_order_changed`), emitted by `move_child` (and by `add_child` /
+`remove_child`, but not by a no-op move) with the new order already visible inside the
+handler. The dock watches the edited scene's `tiles/ground` container and rebinds the
+watch per scene; the plugin funnels `_edit`, `scene_changed` and `scene_closed` into
+one `_sync_dock_to_scene` that refreshes once per scene ROOT — `_edit` because it is
+the reliable "the edited object changed" hook (`scene_changed` is documented for a
+scene that has just been opened, not for switching between two already-open tabs), and
+`scene_closed` DEFERRED, because that signal fires while the closing scene is still in
+the tree and reading it immediately would rebind the watch to a container about to be
+freed. Polling was the other option and was rejected: it re-reads the tree every frame
+to catch something the engine already announces.
+
+*(b) A greyed Move button is explained, not just greyed.* The acceptance wording
+wanted "button greyed AND the host saying so in the log", and a disabled Godot Button
+never emits `pressed` from a click — so a real click on a greyed button logged nothing,
+and only a test that emits the signal could reach the host's refusal. Rather than
+choose between greying (good default) and a live-but-refusing button (log-only),
+`TileBrush.move_refusal_note()` computes the reason from the **same pick-list snapshot**
+the greying uses — so the note and the buttons cannot disagree — and both editors log it
+when the selection lands, once per state change rather than once per click. The hosts'
+`pressed`-path refusals still log `REFUSED:` for a request that arrives anyway. What
+the note is derived from is a pick entry, so `kind` (from the tree) decides and a ground
+layer someone named `Walls` is still movable.
+
+Manual residue: the dock's reorder and the editor's feel under a live cursor
+(`plans/M7.md`).
+
+## D20 — A layer paints one tile set: the one it is named after
+
+**Decision:** a ground layer paints with exactly ONE tile set — the one its name
+answers to — in both editors. "Tile set" here means one `TileSetAtlasSource` (one
+texture and its tiles): the eight ground layers keep sharing the shipping maps'
+single ground `TileSet` resource, and the rule is a gate on the pickers plus a
+guard on the paint path, not a restructure of the maps. `list_layer_tiles(map_root,
+layer, kind)` returns that one source's tiles for a ground layer and the whole
+TileSet for the two contract layers; `tile_refusal_note()` refuses a foreign source
+before a stroke opens; `palette_refusal_note()` explains a picker that is empty
+because nothing in the TileSet is named after the layer. The mapping is DERIVED
+from the layer name (`named_tile_source_id`: the source's `resource_name`, then the
+same words in the other order, then the atlas texture's file name), so there is
+nowhere else for it to be kept in sync. Cells painted before the rule are left
+alone — `three_lane_map`'s 180 `Brick`-source tiles sitting on its `Brick Square`
+layer (15 in `one_lane_map`, none in `campaign_map`) keep drawing, the validator
+says nothing about them, and no new stroke can put one there.
+
+**Alternatives:** (1) *Split the ground TileSet into one TileSet resource per
+texture* — the literal "one tile set per layer", and the option D19 rejected.
+Rejected again: the ground TileSet is `resource_local_to_scene`, so each shipping
+map carries its own embedded copy, and the split would rewrite all three maps, the
+validator's `tile_set` shape check, and the save roundtrip, to store a mapping the
+layer name already states. (2) *Filter by TERRAIN instead of by source* — the
+TileSet's seven terrain names are exactly seven of the eight layer names, so it
+looks ready-made. Rejected: the `Ground` layer's four tiles carry **no** terrain at
+all, so a terrain filter would leave the map's base layer unpaintable, and it would
+read an autotiling concept as an authoring rule. (3) *Let the author pick which set
+a layer uses, one at a time.* Rejected for now: the layer name already is that
+switch — rename the layer and the palette follows the name — while a stored
+per-layer binding is a second source of truth that disagrees with the tree the
+moment the author edits the node in the Scene tree.
+
+**Why:** the maps were already this way, and the one reason D19 gave for refusing
+the restriction does not hold in this asset. Probed on 4.7.2 against the shipping
+ground TileSet: its eight sources hold 1484 `terrains_peering_bit` entries, and the
+terrain ids those bits point at are 0, 1, 2, 3, 4, 5, 6 with counts 188 / 188 / 188
+/ 252 / 228 / 220 / 220 — each id appears only inside its OWN source's bits, so
+there is not one cross-terrain peering bit anywhere in the ground TileSet, and no
+grass-into-mud blending was ever configured to lose. (D19's 1516 counts the whole
+scene including the walls TileSet's 32.) And the maps already paint this way almost
+everywhere: in all three shipping maps `Ground`→0, `Grass`→1, `Grass Dark`→2
+(`Dark Grass`), `Brick Old`→4, `Brick`→3, `Mud`→6 and `Water`→7 each use a single
+source, with ONE exception — `Brick Square` also carries 180 `Brick`-source cells in
+`three_lane_map` (15 in `one_lane_map`, none in `campaign_map`) beside its own 7099 /
+2931. D19's warning that splitting the atlases "would stop grass↔mud↔brick transitions
+blending" described a capability the asset does not have. So this is a gate on
+existing practice: a layer's picker shows its own texture's tiles — 4 for `Ground`, 47
+for `Grass`, 51 for `Mud` — instead of the shared TileSet's 355, "which layer do I
+paint mud on" stops being a free choice the author can get wrong, and autotiling loses
+nothing.
+
+**Consequences:** `list_layer_tiles` gained `map_root` and `kind` (both editors and
+`test_map_store.gd` pass them), and `named_tile_source_id` / `names_match` /
+`keeps_whole_tile_set` / `layer_palette` / `source_label` / `tile_set_names` /
+`tile_refusal_note` / `palette_refusal_note` are new. The mapping runs in three tiers
+and the order is pinned BOTH ways: `Ground` and `Grass` are the SAME texture
+(grass.png), so a source's own name must win before its texture or the base layer would
+be handed the autotiling grass set; and an EXACT name wins over the same words reordered
+even when the reordered source is listed first, so a hand-built TileSet carrying both
+`Grass Dark` and `Dark Grass` cannot make the answer depend on listing order.
+`keeps_whole_tile_set` reads **the tree** first — the identity of the two contract
+nodes, then whether the layer's parent is `tiles/ground` — and only falls back to the
+pick list's `kind` when the tree cannot answer (no `map_root`, or a layer that is
+neither of the two contract nodes nor a `tiles/ground` child), which is the same
+monotone-safety the M7 review pass demanded of the walls guard: a ground layer someone
+NAMED `Walls` stays restricted, and a stale `walls` kind cannot open a ground layer's
+palette. The two contract layers are exempt because Walls' two sources ARE the teams
+(0 = blue, else red) — narrowing it would make the enemy's walls unpaintable — and Walls
+and Trees already use exactly one TileSet each, the one they are named after. A paint
+that arrives with a foreign source is refused BEFORE the stroke or the `UndoRedo` action
+opens, so a refused stroke is never half an undo step — and the note names only what it
+can honestly identify: the layer's own set comes from the layer's own TileSet, so it
+gets a name, while the refused tile is reported by source ID, because source ids collide
+between TileSets (ground 0-7, walls 0-1, trees 0) and labelling it from the target
+layer's TileSet would blame a set the tile never came from. A layer whose picker is
+empty cannot be painted "with nothing" either: `set_cell(coords, -1, …)` is an ERASE
+(pinned in `test_tile_brush_logic.gd`), and an empty `OptionButton` still reports item 0
+selected, so both editors bail out loud before the stroke instead of deleting ground
+under a "Paint tiles" label — the Godot dock lacked that bail until the review pass
+caught it, and it now closes a stroke when the layer dropdown changes mid-drag, as the
+runtime editor has since M7. Both editors say which set the layer answers to on entering
+tile mode; a layer named after nothing (`Sand`) reads "no tiles", says why once per
+state, names the sets it could be renamed to, and refuses a paint out loud, while a
+layer with no TileSet at all is told THAT instead — renaming it could not help. Those
+notes are deduplicated per state, and the memory is dropped when the editor moves to
+another map or another edited scene, so the next map's identically named layer is
+explained rather than silently swallowed. The mapping is also what the save roundtrip is
+tested against, and one caveat is worth stating: `map/tool/mirror_tiles.gd` is a @tool
+mirror script attached to NO shipping map, and it copies a cell's own source to its
+twin without consulting this rule — if anyone ever attaches it, it would propagate
+pre-rule foreign cells the same way it propagates legal ones.
+Pinned by `tests/unit/test_tile_brush_logic.gd` (rewritten
+`_test_list_layer_tiles`, new `_test_named_tile_source` read off the real shipping
+TileSet, new `_test_palette_guards`), `tests/unit/test_map_editor_tools.gd`
+(`_test_layer_tile_sets`: the whole rule driven through the runtime editor,
+including a foreign tile reaching the paint path via the documented
+`OptionButton.select()`-does-not-emit quirk) and `tests/unit/test_map_store.gd`
+(the palettes survive the save roundtrip — eight reloaded layers answering to eight
+different tile sets — because the mapping reads the SAVED TileSet's `resource_name` and
+texture path). `test_tile_brush_logic.gd` also pins the Godot fact the empty-picker bail
+rests on: `set_cell(coords, -1, …)` erases. Pin 991 -> 1152. No shipping map files
+changed, no golden re-record (the editor is not in the golden path).
+
+Manual residue: what the narrower pickers feel like under a live cursor in both editors
+— whether one texture's worth of tiles (4 for `Ground`, 47 for `Grass`, 51 for `Mud`) is
+easier to read than the shared TileSet's 355 — and whether the dock's canvas clicks feel
+right now that an empty picker refuses out loud (`plans/M8.md`).
+
+## D21 — The tile picker is a preview grid three textures wide
+
+**Decision:** the tile picker in BOTH editors is one shared control,
+`addons/map_editor/tile_picker.gd`: a `Button` whose face keeps reading the picked
+tile's label exactly as the `OptionButton`'s did, opening its own `PopupPanel` →
+`ScrollContainer` → `GridContainer` **three cells wide**, one 64px preview per cell,
+its `(source, atlas)` label in the cell's tooltip. The popup is capped at 320px tall
+and scrolls its own overflow, which makes it the ONE transient scrollable region in
+either editor: the M6 rule that nothing in the panels scrolls out of reach stands
+unchanged, because a popup is a window the author opens on purpose and closes on a
+pick, not a control sitting in the tool panel. The preview box drops 96px → 64px,
+and the picker keeps the dropdown's API — `clear` / `add_item` / `item_count` /
+`get_item_text` / `select` / `selected` / `disabled` / `item_selected` — so neither
+host's selection code changed and `select()` keeps the engine's "a state change is
+not a click" behaviour.
+
+**Alternatives:** (1) *Keep the `OptionButton` and shrink the icons.* Rejected: an
+`OptionButton` popup is a `PopupMenu`, and a `PopupMenu` is one item per row with no
+column layout of any kind in 4.7.2 — smaller previews would not make the list wider,
+it would only make 47 rows of them shorter, and the 96px box existed because an 8px
+atlas cell is unreadable at native size. (2) *An inline 3-wide grid inside TileTools.*
+Rejected: 16 rows of previews means a ScrollContainer **in the panel**, which is
+exactly what M6 ruled out, and TileTools would then be taller than the window. (3)
+*Paginate the tile list behind a "more" button.* Rejected: it hides the shape of the
+atlas, which is the thing an author is looking at when choosing an autotiling tile,
+and it adds state to a picker that has none.
+
+**Why:** measured against the shipping ground TileSet, a ground layer's picker is one
+texture's tiles (D20) — 4 for `Ground`, 47 for `Grass` and `Dark Grass`, 55 for `Brick`
+— so at 96px per row one dropdown was a 47-to-55-row stack ~4700px tall against a
+window whose viewport is 800x600: only the first handful was ever reachable, and the
+rest was unreachable rather than merely out of view. Three across is 3×64 + 2×6 = 204px
+wide and 16 rows = 1114px tall, which capped to 320px fits on screen with the rest of
+the atlas inside the popup where it can be scrolled. Measured on 4.7.2 through the real
+editor scene with `Grass` selected: the grid is `204 x 1114`, the scroller it sits in is
+`212 x 320` (the cap), the popup `220 x 328`, and once the layout has sorted the
+`ScrollContainer`'s vertical bar reports `visible = true`, `max_value = 1114`,
+`page = 320` — the atlas really is scrollable rather than clipped. Engine facts probed on 4.7.2 while
+building it: 4.7.2's `PopupPanel` has no `post_popup()`/`popup_post()` (`Window.popup(rect)`
+is the non-exclusive open), a `ScrollContainer` asks for no height of its own — its
+minimum size is (content, 0), which is what lets the cap decide the popup's height —
+and `GridContainer` spacing comes from the theme constants `h_separation`/`v_separation`,
+so a `separation` override is stored and never consulted. The two editors' pickers are
+now the same file rather than the same wording maintained twice.
+
+**Consequences:** `editor_ui.gd`'s `TILE_ICON_PX` is gone (the picker's `PICKER_ICON_PX`
+is the one number); `tile_brush_logic.tile_icon()`'s 96 default stays — pinned by
+`test_tile_brush_logic.gd` — but its comment no longer claims the dock uses it, because
+callers now pass the size they lay out with. The grid cells are toggle `Button`s lit
+with `set_pressed_no_signal`, so moving the selection can never look like a click on
+another tile, and clicking the cell that is already lit re-lights it: the picker is
+never left holding nothing, which matters because a picker holding nothing is the state
+the D20 bail exists to catch. `BaseButton` has no `press()` to call headless, so the
+cell click is driven through its own `toggled` path in the tests. The parity claim is
+pinned both halves: the runtime side by the control's own `resource_path`, and the dock
+half — editor-only, never instantiated headless — by reading `editor_dock.gd`'s source
+for the same preload. The scroll-containment helper in `test_map_editor_tools.gd` no
+longer descends into `Window` children, which is the difference this change draws: the
+panels never scroll, a popup scrolls its own overflow. Pin 1152 -> 1178. No shipping map
+files changed, no golden re-record (the editor is not in the golden path).
+
+Manual residue: what three-wide actually feels like under a live cursor in both editors —
+whether the scrollbar that the layout does take (measured headless: visible, `max_value`
+1114, `page` 320) is comfortable to drag on a 16-row atlas, whether 64px previews are
+big enough to tell a `Grass` corner tile from a `Grass Dark` one, whether the popup lands
+where the author expects it under the picker's face, and whether the same popup behaves
+inside the Godot editor's dock panel as it does in the running game (`plans/M8.md`, and
+the D20 residue about what the narrower pickers feel like).

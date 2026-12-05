@@ -23,7 +23,92 @@ STEP_TIMEOUT="${STEP_TIMEOUT:-180}"
 # file than the reporter: a runner that crashes, hangs, or is bypassed cannot
 # fake a green result without editing both files. Bump this when you add
 # tests — the suite will fail with the actual count until you do.
-EXPECTED_UNIT_TESTS="${EXPECTED_UNIT_TESTS:-707}"
+# Bumped 781 -> 810 for the two windowed-mode defect regressions in
+# test_map_editor_tools.gd: the mode buttons driven through a real Button press
+# (clicking a mode left the left tool panel with no tool box), and Buildings
+# mode picking a building by its selection footprint instead of its origin
+# (right-clicking a building's body did nothing, in silence).
+# Bumped 810 -> 827 for team COLORS: test_map_editor.gd now checks the scaffold's
+# buildings animate their team color (and pins that sprite overrides inside a
+# building instance do NOT survive pack()), and test_map_editor_tools.gd checks
+# a New map's colors plus the install-time re-derivation from each building's
+# saved `team`.
+# Bumped 827 -> 957 for the ground-layer rework: a new map now scaffolds ONE
+# TileMapLayer per ground texture (Ground, Grass, Grass Dark, Mud, Brick Old,
+# Brick, Brick Square, Water — the shipping maps' own tiles/ground) and both
+# editors pick which one a click paints, in the map's own draw order, with Move
+# layer up/down reordering a ground layer. test_tile_brush_logic.gd covers layer
+# DISCOVERY (paintable_layers / layer_for_path / layer_index) and the reorder
+# maths (layer_move_target / move_layer: both ends, the walls/trees refusals, the
+# undo-index recipe, a stray non-TileMapLayer in tiles/ground); test_map_editor.gd
+# checks the scaffold's layer set against one_lane_map.tscn and the validator's
+# new tiles/ground shape rules; test_map_store.gd pins that a reorder survives
+# the save/load roundtrip; test_map_editor_tools.gd drives the runtime editor's
+# layer dropdown and Move buttons (gating, one undo action per move, the dropdown
+# following the tree, a refused move, a stroke committed before a move).
+# 957 -> 991 on top of that, for what the review pass turned up:
+#   +10  the engine hook the GODOT dock follows the tree with. The dock is
+#        editor-only and never instantiated headless, so the hook it relies on is
+#        what gets pinned: Node.child_order_changed is a SIGNAL (no
+#        tree_order_changed exists), it fires on move_child in both directions and
+#        on remove_child, the new child order is already visible inside the
+#        handler, and Node.get_index_in_parent() really is absent.
+#   +12  move_refusal_note: why a greyed Move button is greyed, said out loud
+#        (ends of the ground run, the two contract layers, an unknown path, a map
+#        with one ground layer) — kind decides, never the layer's name.
+#   +7   the same notes driven through the real runtime editor's dropdown, and
+#        that a note is reported once per state, not once per click.
+#   +3   the walls guard is about the walls LAYER: a stale or unresolved pick kind
+#        cannot let a stroke into it, while the ground layers stay unguarded.
+# 991 -> 1152 for the single-tile-set-per-layer rule (DECISIONS.md D20):
+#   +104 test_tile_brush_logic.gd: the name -> atlas-source mapping read off the REAL
+#        shipping TileSet (all eight layer names, the reversed 'Dark Grass', the four
+#        sources nobody named, case, '_', and the two sources that share grass.png so
+#        a NAME has to beat a TEXTURE for the base layer); tier 3 measured on its own
+#        with a REAL res:// texture, because every fixture in this file uses
+#        PlaceholderTexture2D and has no path to match on; tier order pinned the other
+#        way too (an exact name beats the same words reordered, even when the
+#        reordered source is listed FIRST); list_layer_tiles now returns ONE tile set
+#        for a ground layer and the whole TileSet for the two contract layers (Walls'
+#        sources ARE the teams, and the trees layer outranks a stale pick kind); the
+#        paint guard (own set allowed, a foreign set refused in words that reports the
+#        foreign tile by ID rather than naming a tile set it cannot identify, erase
+#        never refused, a stale 'walls' kind cannot open a ground layer's palette
+#        because the TREE decides, a tiles/ground layer merely NAMED 'Walls' stays
+#        restricted, and no map_root does not mute the guard); the empty-palette note
+#        plus the DIFFERENT note for a layer with no TileSet at all (renaming it cannot
+#        help); and a pinned Godot 4.7 fact — set_cell(coords, -1, …) is an ERASE,
+#        which is why a paint path must bail on an empty pick list.
+#   +55  test_map_editor_tools.gd: the same rule driven through the real runtime
+#        editor — Tiles mode says which set the layer paints, each ground layer's
+#        dropdown holds exactly one set and eight layers get eight different ones,
+#        Walls keeps both team sources, a stroke with the layer's own set paints, a
+#        foreign tile reaching the paint path (a pick list never rebuilt, the
+#        documented OptionButton.select() quirk) paints NOTHING and opens no undo
+#        action while the refusal lands in the log WITHOUT naming a tile set it cannot
+#        identify, and a layer named after nothing reads "no tiles", explains itself
+#        once per state, and says out loud that it refuses to be painted into.
+#   +2   test_map_store.gd: every ground layer still lists EXACTLY ONE tile set after
+#        the save/load roundtrip and the eight reloaded layers answer to eight
+#        DIFFERENT ones (the mapping reads the SAVED TileSet's resource_name and its
+#        texture's res:// path — a whole shared TileSet coming back would mean the
+#        mapping was lost in the save).
+# 1152 -> 1178 for the tile picker becoming a preview GRID three textures wide
+# (DECISIONS.md D21):
+#   +25  test_map_editor_tools.gd: the picker is no longer an OptionButton (whose
+#        PopupMenu is one-item-per-row with no column layout at all in 4.7.2) but a
+#        PopupPanel holding a GridContainer THREE cells wide; the grid is exactly
+#        3 previews across and 47 tiles stand 16 rows tall instead of 47; the popup
+#        is capped to POPUP_MAX_HEIGHT and the grid is taller than the box it is
+#        shown in, so a whole atlas scrolls INSIDE the popup rather than off the
+#        bottom of the screen; a cell click reaches the host as ui.selected_tile()
+#        through the engine's own toggle path (BaseButton has no press() to call
+#        headless), the popup closes on the pick, clicking the already-lit cell
+#        re-lights it instead of leaving the picker holding nothing, select() still
+#        emits nothing (the same quirk both hosts rebuild their pick lists on), and
+#        both editors are pinned to the ONE shared control rather than two copies.
+#   +1   the empty picker says "no tiles" on its own face, not only inside its popup.
+EXPECTED_UNIT_TESTS="${EXPECTED_UNIT_TESTS:-1178}"
 
 # Godot binary: argument > GODOT env var > "godot" on PATH.
 GODOT="${1:-${GODOT:-godot}}"
