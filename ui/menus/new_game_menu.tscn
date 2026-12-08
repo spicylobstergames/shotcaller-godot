@@ -88,6 +88,24 @@ button_group = SubResource("ButtonGroup_h0a0m")
 text = "1-lane"
 alignment = 1
 
+[node name="left_right_1_lane_checkbox" type="CheckBox" parent="VBoxContainer/HBoxContainer"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(100, 0)
+layout_mode = 2
+button_group = SubResource("ButtonGroup_h0a0m")
+tooltip_text = "Generated level: one lane, blue base on the left, red base on the right, river across the middle."
+text = "1-lane (left vs right)"
+alignment = 1
+
+[node name="left_right_3_lane_checkbox" type="CheckBox" parent="VBoxContainer/HBoxContainer"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(100, 0)
+layout_mode = 2
+button_group = SubResource("ButtonGroup_h0a0m")
+tooltip_text = "Generated level: three lanes and a river every lane must cross, generated from the same layout rules as the 1-lane version."
+text = "3-lane (left vs right)"
+alignment = 1
+
 [node name="HSeparator" type="HSeparator" parent="VBoxContainer" unique_id=14710089]
 layout_mode = 2
 

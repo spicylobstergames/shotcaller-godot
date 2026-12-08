@@ -108,7 +108,14 @@ STEP_TIMEOUT="${STEP_TIMEOUT:-180}"
 #        emits nothing (the same quirk both hosts rebuild their pick lists on), and
 #        both editors are pinned to the ONE shared control rather than two copies.
 #   +1   the empty picker says "no tiles" on its own face, not only inside its popup.
-EXPECTED_UNIT_TESTS="${EXPECTED_UNIT_TESTS:-1178}"
+#   +146 tools/map_forge: forged maps pass the editor validator with no errors, every
+#        lane floods end to end with its gates open, blue and red inventories are
+#        rotation twins with the lane names swapped, painted coverage is closed under
+#        the tile mirror (walls under the span mirror), the learned tile grammar covers
+#        every layer the forge paints, the layout specs author only the blue half,
+#        forging the same spec twice gives the identical cell signature, and the new
+#        game menu offers each of the four maps as a scene that exists.
+EXPECTED_UNIT_TESTS="${EXPECTED_UNIT_TESTS:-1324}"
 
 # Godot binary: argument > GODOT env var > "godot" on PATH.
 GODOT="${1:-${GODOT:-godot}}"

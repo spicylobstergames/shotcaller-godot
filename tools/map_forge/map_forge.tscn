@@ -1,0 +1,6 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://tools/map_forge/map_forge_cli.gd" id="1"]
+
+[node name="MapForge" type="Node"]
+script = ExtResource("1")
