@@ -115,7 +115,7 @@ layout_mode = 2
 
 [node name="new_game_menu" parent="mid" unique_id=1268086608 instance=ExtResource("14")]
 unique_name_in_owner = true
-visible = false
+custom_minimum_size = Vector2(800, 475)
 layout_mode = 2
 
 [node name="leader_select_menu" parent="mid" unique_id=1123441904 instance=ExtResource("4")]
