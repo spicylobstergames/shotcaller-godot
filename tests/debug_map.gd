@@ -65,10 +65,22 @@ func start():
 		# exercised and wave spawns behave; debug_map has no lanes node and
 		# no fog, so the map-ready chain would stall there.
 		if "--smoke" in OS.get_cmdline_user_args() or "--perf" in OS.get_cmdline_user_args():
-			game.map_manager.current_map = "three_lane_map"
+			# The default stays the shipping map so the suite's smoke and golden replay
+			# measure the same thing they always measured. `--smoke-map=NAME` points the
+			# same 300-tick boot at any scene in map/maps/, which is how a generated map
+			# gets proven to play rather than merely to validate.
+			game.map_manager.current_map = _smoke_map()
 		else:
 			game.map_manager.current_map = "debug_map"
 		game.start()
+
+# Which scene in map/maps/ a smoke or perf boot plays. Bare name, the same form
+# map_manager.current_map takes anywhere else.
+static func _smoke_map() -> String:
+	for arg in OS.get_cmdline_user_args():
+		if arg.begins_with("--smoke-map="):
+			return arg.trim_prefix("--smoke-map=")
+	return "three_lane_map"
 
 func spawn_unit():
 	if stress: spawn_random_units()

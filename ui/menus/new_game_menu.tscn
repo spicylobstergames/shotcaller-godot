@@ -2,7 +2,7 @@
 
 [ext_resource type="Script" uid="uid://cvpvf288twbd1" path="res://ui/menus/new_game_menu.gd" id="1"]
 [ext_resource type="Theme" uid="uid://deq6ivis1mman" path="res://assets/ui/theme/menu_theme.tres" id="1_t6mua"]
-[ext_resource type="PackedScene" path="res://ui/menus/leader_selection/leader_select_item.tscn" id="2"]
+[ext_resource type="PackedScene" uid="uid://cg0ej2dd1sbtp" path="res://ui/menus/leader_selection/leader_select_item.tscn" id="2"]
 
 [sub_resource type="ButtonGroup" id="ButtonGroup_h0a0m"]
 resource_name = "map"
@@ -23,7 +23,7 @@ bg_color = Color(0.0862745, 0.0627451, 0.105882, 1)
 bg_color = Color(0.0862745, 0.0627451, 0.105882, 1)
 
 [node name="new_game_menu" type="Panel" unique_id=843721342]
-custom_minimum_size = Vector2(460, 475)
+custom_minimum_size = Vector2(800, 475)
 anchors_preset = 8
 anchor_left = 0.5
 anchor_top = 0.5
@@ -86,6 +86,24 @@ custom_minimum_size = Vector2(100, 0)
 layout_mode = 2
 button_group = SubResource("ButtonGroup_h0a0m")
 text = "1-lane"
+alignment = 1
+
+[node name="left_right_1_lane_checkbox" type="CheckBox" parent="VBoxContainer/HBoxContainer" unique_id=1037888866]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(100, 0)
+layout_mode = 2
+tooltip_text = "Generated level: one lane, blue base on the left, red base on the right, river across the middle."
+button_group = SubResource("ButtonGroup_h0a0m")
+text = "1-lane (left vs right)"
+alignment = 1
+
+[node name="left_right_3_lane_checkbox" type="CheckBox" parent="VBoxContainer/HBoxContainer" unique_id=1833628352]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(100, 0)
+layout_mode = 2
+tooltip_text = "Generated level: three lanes and a river every lane must cross, generated from the same layout rules as the 1-lane version."
+button_group = SubResource("ButtonGroup_h0a0m")
+text = "3-lane (left vs right)"
 alignment = 1
 
 [node name="HSeparator" type="HSeparator" parent="VBoxContainer" unique_id=14710089]

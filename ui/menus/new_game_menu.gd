@@ -51,6 +51,14 @@ func get_leaders(team):
 
 
 func get_selected_map():
+	# The four map checkboxes share one button_group, so exactly one is pressed;
+	# the order is just what wins if a saved UI state ever has two of them set.
+	# The left-to-right pair are the generated maps (tools/map_forge), which
+	# map_manager resolves from res://map/maps/<name>.tscn without a preload.
+	if $"%left_right_1_lane_checkbox".is_pressed():
+		return "left_right_one_lane_map"
+	if $"%left_right_3_lane_checkbox".is_pressed():
+		return "left_right_three_lane_map"
 	if $"%1_lane_checkbox".is_pressed():
 		return "one_lane_map"
 	else:
